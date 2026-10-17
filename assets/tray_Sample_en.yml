@@ -1,0 +1,30 @@
+# dsh-tray sample configuration (defaults)
+# Place next to the executable (must be non-empty) or at %APPDATA%\dsh-tray\tray.yml.
+
+dsh:
+  # Explicit bin.js; empty = dshvm current-bin.txt -> npm global -> npx cache
+  command: ""
+  # Explicit node.exe; empty = node.exe on PATH
+  node: ""
+  # Only web-capable profiles are supported
+  profile: web
+  port: 3080
+  # Empty = dshvm active-data.txt, otherwise inherit the environment
+  home: ""
+  args: []
+  auto_start: true
+  start_timeout_ms: 60000
+
+restart:
+  on_exit: on_crash    # never | on_crash | always
+  window_ms: 8000
+
+ui:
+  locale: ""           # empty = follow the system; zh / en
+  open_on_start: true
+  mode: browser        # browser (v1); app_window is P2
+  dark_menu: auto      # auto | always | never
+
+logs:
+  max_bytes: 4194304
+  keep: 3

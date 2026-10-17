@@ -1,0 +1,471 @@
+//! Ownership of the dsh child process: Job Object, output pipes, log rotation
+//! and capture of the authenticated URL printed at startup.
+
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject,
+};
+
+use crate::dsh::target;
+use crate::paths;
+use crate::settings::Settings;
+use crate::state::ServerState;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_LINES: usize = 40;
+
+pub struct Server {
+    child: Option<Child>,
+    job: HANDLE,
+    port: u16,
+    profile: String,
+    version: Option<String>,
+    token: Arc<Mutex<Option<String>>>,
+    lines: Arc<Mutex<VecDeque<String>>>,
+    log_path: PathBuf,
+    started_at: Option<Instant>,
+    deadline: Option<Instant>,
+    state: ServerState,
+    stop_requested: bool,
+    last_error: Option<String>,
+}
+
+impl Server {
+    /// The state before anything has been started.
+    pub fn stopped(settings: &Settings) -> Self {
+        Self {
+            child: None,
+            job: std::ptr::null_mut(),
+            port: settings.dsh.port,
+            profile: settings.dsh.profile.clone(),
+            version: None,
+            token: Arc::new(Mutex::new(None)),
+            lines: Arc::new(Mutex::new(VecDeque::new())),
+            log_path: paths::log_dir().join("server.log"),
+            started_at: None,
+            deadline: None,
+            state: ServerState::Stopped,
+            stop_requested: false,
+            last_error: None,
+        }
+    }
+
+    /// Spawn `node <bin.js> --profile <profile> --no-open --port <port>`.
+    pub fn start(settings: &Settings) -> Result<Self, String> {
+        let target = target::resolve(settings)?;
+        let port = pick_port(settings.dsh.port)?;
+        let log_path = paths::log_dir().join("server.log");
+        let log = open_log(&log_path, settings.logs.max_bytes, settings.logs.keep)
+            .ok()
+            .map(|file| Arc::new(Mutex::new(file)));
+        let job = create_job()?;
+
+        let mut command = Command::new(&target.node);
+        command
+            .arg(&target.bin)
+            .arg("--profile")
+            .arg(&target.profile)
+            .arg("--no-open")
+            .arg("--port")
+            .arg(port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+        for argument in &settings.dsh.args {
+            command.arg(argument);
+        }
+        if let Some(home) = &target.home {
+            command.env("DSH_HOME", home);
+        }
+
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                unsafe { CloseHandle(job) };
+                return Err(format!(
+                    "无法启动 {}：{error}\n\n请检查 tray.yml 的 dsh.node / dsh.command",
+                    target.node
+                ));
+            }
+        };
+
+        // Nested jobs are supported on Windows 8+, but a process may already be in
+        // a job that forbids nesting; failing here only costs the kill-on-close
+        // guarantee, so keep going and fall back to killing the child directly.
+        let assigned = unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) != 0 };
+        let job = if assigned {
+            job
+        } else {
+            unsafe { CloseHandle(job) };
+            std::ptr::null_mut()
+        };
+
+        let token = Arc::new(Mutex::new(None));
+        let lines = Arc::new(Mutex::new(VecDeque::new()));
+        if let Some(stdout) = child.stdout.take() {
+            spawn_reader(stdout, log.clone(), Some(token.clone()), lines.clone());
+        }
+        if let Some(stderr) = child.stderr.take() {
+            spawn_reader(stderr, log.clone(), None, lines.clone());
+        }
+
+        if let Some(file) = &log {
+            if let Ok(mut file) = file.lock() {
+                let _ = writeln!(
+                    file,
+                    "=== dsh {} started: pid {} port {} ===",
+                    target.profile,
+                    child.id(),
+                    port
+                );
+            }
+        }
+
+        Ok(Self {
+            child: Some(child),
+            job,
+            port,
+            profile: target.profile,
+            version: target.version,
+            token,
+            lines,
+            log_path,
+            started_at: Some(Instant::now()),
+            deadline: Some(Instant::now() + Duration::from_millis(settings.dsh.start_timeout_ms)),
+            state: ServerState::Starting,
+            stop_requested: false,
+            last_error: None,
+        })
+    }
+
+    /// Physical liveness and readiness, collapsed into one state transition.
+    pub fn poll(&mut self) {
+        let mut next = self.state;
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let code = status.code();
+                    self.child = None;
+                    self.cleanup_job();
+                    self.started_at = None;
+                    if self.stop_requested {
+                        next = ServerState::Stopped;
+                    } else {
+                        next = ServerState::Failed;
+                        self.last_error = Some(match code {
+                            Some(code) => format!("服务已退出（退出码 {code}）"),
+                            None => "服务已退出".to_string(),
+                        });
+                    }
+                }
+                Ok(None) => {
+                    if self.token_url().is_some() || port_open(self.port) {
+                        next = ServerState::Running;
+                    } else if self
+                        .deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                    {
+                        self.stop();
+                        next = ServerState::Failed;
+                        self.last_error = Some("启动超时：端口没有就绪".to_string());
+                    } else {
+                        next = ServerState::Starting;
+                    }
+                }
+                Err(_) => {}
+            }
+        } else {
+            next = if port_open(self.port) {
+                ServerState::External
+            } else {
+                ServerState::Stopped
+            };
+        }
+        self.state = next;
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_requested = true;
+        if let Some(mut child) = self.child.take() {
+            if self.job.is_null() {
+                let _ = child.kill();
+            } else {
+                unsafe { TerminateJobObject(self.job, 1) };
+            }
+            let _ = child.wait();
+        }
+        self.cleanup_job();
+        if let Ok(mut token) = self.token.lock() {
+            *token = None;
+        }
+        self.started_at = None;
+        self.state = ServerState::Stopped;
+        self.stop_requested = false;
+    }
+
+    /// Leave the child running and drop the job's kill-on-close guarantee.
+    pub fn detach(&mut self) {
+        if !self.job.is_null() {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = 0;
+            unsafe {
+                SetInformationJobObject(
+                    self.job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                CloseHandle(self.job);
+            }
+            self.job = std::ptr::null_mut();
+        }
+        self.child = None;
+        self.state = ServerState::Stopped;
+    }
+
+    pub fn mark_external(&mut self, port: u16) {
+        self.port = port;
+        self.state = ServerState::External;
+        self.started_at = None;
+    }
+
+    fn cleanup_job(&mut self) {
+        if !self.job.is_null() {
+            unsafe {
+                TerminateJobObject(self.job, 1);
+                CloseHandle(self.job);
+            }
+            self.job = std::ptr::null_mut();
+        }
+    }
+
+    pub fn state(&self) -> ServerState {
+        self.state
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    pub fn has_token(&self) -> bool {
+        self.token
+            .lock()
+            .map(|token| token.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn token_url(&self) -> Option<String> {
+        self.token.lock().ok().and_then(|token| token.clone())
+    }
+
+    /// The authenticated URL when available, otherwise the clean origin.
+    pub fn url(&self) -> String {
+        self.token_url()
+            .unwrap_or_else(|| format!("http://127.0.0.1:{}", self.port))
+    }
+
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at
+            .map(|at| at.elapsed().as_secs())
+            .unwrap_or(0)
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub fn last_lines(&self) -> Vec<String> {
+        self.lines
+            .lock()
+            .map(|lines| lines.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn log_path(&self) -> &Path {
+        &self.log_path
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if !self.job.is_null() {
+            unsafe { CloseHandle(self.job) };
+            self.job = std::ptr::null_mut();
+        }
+    }
+}
+
+fn create_job() -> Result<HANDLE, String> {
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return Err("无法创建 Job Object".to_string());
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            CloseHandle(job);
+            return Err("无法设置 Job Object".to_string());
+        }
+        Ok(job)
+    }
+}
+
+fn spawn_reader<R: Read + Send + 'static>(
+    reader: R,
+    log: Option<Arc<Mutex<File>>>,
+    token: Option<Arc<Mutex<Option<String>>>>,
+    lines: Arc<Mutex<VecDeque<String>>>,
+) {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let text = line.trim_end_matches(['\r', '\n']).to_string();
+                    if let Some(file) = &log {
+                        if let Ok(mut file) = file.lock() {
+                            let _ = writeln!(file, "{text}");
+                        }
+                    }
+                    if let Some(token) = &token {
+                        if let Ok(mut slot) = token.lock() {
+                            if slot.is_none() {
+                                if let Some(url) = parse_url_line(&text) {
+                                    *slot = Some(url);
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(mut lines) = lines.lock() {
+                        if lines.len() >= MAX_LINES {
+                            lines.pop_front();
+                        }
+                        // Keep the ring bounded even for a pathological line.
+                        lines.push_back(text.chars().take(2000).collect());
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+/// Extract the authenticated URL from `dsh web: <url>`.
+pub fn parse_url_line(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix("dsh web:")?;
+    let url = rest.trim();
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+/// First port at or after `start` that accepts a loopback bind.
+pub fn pick_port(start: u16) -> Result<u16, String> {
+    for port in start..start.saturating_add(100) {
+        if port == 0 {
+            continue;
+        }
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    Err(format!("从 {start} 开始找不到空闲端口"))
+}
+
+pub fn port_open(port: u16) -> bool {
+    TcpStream::connect_timeout(
+        &format!("127.0.0.1:{port}")
+            .parse()
+            .expect("loopback address is valid"),
+        Duration::from_millis(150),
+    )
+    .is_ok()
+}
+
+fn open_log(path: &Path, max_bytes: u64, keep: u32) -> std::io::Result<File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Ok(metadata) = std::fs::metadata(path) {
+        if metadata.len() >= max_bytes {
+            rotate(path, keep);
+        }
+    }
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
+fn rotate(path: &Path, keep: u32) {
+    for index in (1..keep).rev() {
+        let from = sibling(path, index);
+        let to = sibling(path, index + 1);
+        if from.exists() {
+            let _ = std::fs::rename(from, to);
+        }
+    }
+    let _ = std::fs::rename(path, sibling(path, 1));
+}
+
+fn sibling(path: &Path, index: u32) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{index}"));
+    PathBuf::from(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_only_the_authenticated_line() {
+        assert_eq!(
+            parse_url_line("dsh web: http://127.0.0.1:3080/?token=abc").as_deref(),
+            Some("http://127.0.0.1:3080/?token=abc")
+        );
+        assert_eq!(parse_url_line("dsh web: opening the browser"), None);
+        assert_eq!(parse_url_line("noise"), None);
+    }
+
+    #[test]
+    fn port_picker_skips_a_bound_port() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let busy = listener.local_addr().expect("addr").port();
+        let picked = pick_port(busy).expect("a free port");
+        assert_ne!(picked, busy);
+        assert!(picked > busy);
+    }
+}

@@ -1,0 +1,30 @@
+# dsh-tray 配置示例（默认值）
+# 放到 exe 同目录（必须非空）或 %APPDATA%\dsh-tray\tray.yml。
+
+dsh:
+  # 显式 bin.js；留空 = dshvm current-bin.txt → npm 全局 → npx 缓存
+  command: ""
+  # 显式 node.exe；留空 = PATH 上的 node.exe
+  node: ""
+  # 仅支持提供 Web UI 的 profile
+  profile: web
+  port: 3080
+  # 留空 = dshvm active-data.txt，否则继承环境
+  home: ""
+  args: []
+  auto_start: true
+  start_timeout_ms: 60000
+
+restart:
+  on_exit: on_crash    # never | on_crash | always
+  window_ms: 8000
+
+ui:
+  locale: ""           # 空 = 跟随系统；zh / en
+  open_on_start: true
+  mode: browser        # browser（v1）；app_window 为 P2
+  dark_menu: auto      # auto | always | never
+
+logs:
+  max_bytes: 4194304
+  keep: 3

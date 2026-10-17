@@ -1,0 +1,353 @@
+//! `tray.yml` loading: a deliberately small YAML subset.
+//!
+//! Supported: top-level sections, one nested level, `#` comments, quoted
+//! scalars and inline `[a, b]` lists. Anything else is ignored with a warning;
+//! a broken config must never stop the tray from starting.
+
+use std::path::PathBuf;
+
+use crate::paths;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub dsh: Dsh,
+    pub restart: Restart,
+    pub ui: Ui,
+    pub logs: Logs,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dsh {
+    /// Explicit path to `@deepseek-ai/dsh/lib/bin.js`; empty means discover.
+    pub command: String,
+    /// Explicit `node.exe`; empty means the one on `PATH`.
+    pub node: String,
+    /// Web-capable profile under `$DSH_HOME/profiles`.
+    pub profile: String,
+    pub port: u16,
+    /// `DSH_HOME`; empty means dshvm's active-data or the inherited environment.
+    pub home: String,
+    pub args: Vec<String>,
+    pub auto_start: bool,
+    pub start_timeout_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartPolicy {
+    Never,
+    OnCrash,
+    Always,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Restart {
+    pub on_exit: RestartPolicy,
+    pub window_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DarkMenu {
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ui {
+    /// `zh` / `en`; empty follows the Windows UI language.
+    pub locale: String,
+    pub open_on_start: bool,
+    pub mode: String,
+    pub dark_menu: DarkMenu,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Logs {
+    pub max_bytes: u64,
+    pub keep: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            dsh: Dsh {
+                command: String::new(),
+                node: String::new(),
+                profile: "web".to_string(),
+                port: 3080,
+                home: String::new(),
+                args: Vec::new(),
+                auto_start: true,
+                start_timeout_ms: 60_000,
+            },
+            restart: Restart {
+                on_exit: RestartPolicy::OnCrash,
+                window_ms: 8_000,
+            },
+            ui: Ui {
+                locale: String::new(),
+                open_on_start: true,
+                mode: "browser".to_string(),
+                dark_menu: DarkMenu::Auto,
+            },
+            logs: Logs {
+                max_bytes: 4 * 1024 * 1024,
+                keep: 3,
+            },
+        }
+    }
+}
+
+/// Load the config next to the executable or under `%APPDATA%`.
+pub fn load() -> (Settings, PathBuf, Vec<String>) {
+    let path = paths::config_path();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let (settings, warnings) = parse_str(&text);
+            (settings, path, warnings)
+        }
+        Err(_) => (Settings::default(), path, Vec::new()),
+    }
+}
+
+/// Parse the supported YAML subset. Returns the settings plus human-readable
+/// warnings for lines that could not be understood.
+pub fn parse_str(text: &str) -> (Settings, Vec<String>) {
+    let mut settings = Settings::default();
+    let mut warnings = Vec::new();
+    let mut section = String::new();
+
+    for (index, raw) in text.lines().enumerate() {
+        let line = strip_comment(raw).trim_end().to_string();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = line.trim();
+        if indent == 0 {
+            match trimmed.strip_suffix(':') {
+                Some(name) => section = name.trim().to_string(),
+                None => warnings.push(format!(
+                    "line {}: expected a section, got {trimmed:?}",
+                    index + 1
+                )),
+            }
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once(':') else {
+            warnings.push(format!("line {}: expected `key: value`", index + 1));
+            continue;
+        };
+        apply(
+            &mut settings,
+            &section,
+            key.trim(),
+            value.trim(),
+            &mut warnings,
+        );
+    }
+    (settings, warnings)
+}
+
+fn apply(
+    settings: &mut Settings,
+    section: &str,
+    key: &str,
+    value: &str,
+    warnings: &mut Vec<String>,
+) {
+    match section {
+        "dsh" => match key {
+            "command" => settings.dsh.command = scalar(value),
+            "node" => settings.dsh.node = scalar(value),
+            "profile" => {
+                let profile = scalar(value);
+                if profile.is_empty() {
+                    warnings.push("dsh.profile is empty; keeping `web`".to_string());
+                } else {
+                    settings.dsh.profile = profile;
+                }
+            }
+            "port" => match parse_u64(value) {
+                Some(port) if port > 0 && port <= 65_535 => settings.dsh.port = port as u16,
+                _ => warnings.push(format!("dsh.port: expected 1..65535, got {value:?}")),
+            },
+            "home" => settings.dsh.home = scalar(value),
+            "args" => settings.dsh.args = list(value),
+            "auto_start" => match parse_bool(value) {
+                Some(flag) => settings.dsh.auto_start = flag,
+                None => warnings.push(format!(
+                    "dsh.auto_start: expected true/false, got {value:?}"
+                )),
+            },
+            "start_timeout_ms" => match parse_u64(value) {
+                Some(ms) if ms >= 1_000 => settings.dsh.start_timeout_ms = ms,
+                _ => warnings.push(format!(
+                    "dsh.start_timeout_ms: expected >=1000, got {value:?}"
+                )),
+            },
+            _ => warnings.push(format!("unknown key dsh.{key}")),
+        },
+        "restart" => match key {
+            "on_exit" => {
+                settings.restart.on_exit = match scalar(value).as_str() {
+                    "never" => RestartPolicy::Never,
+                    "on_crash" => RestartPolicy::OnCrash,
+                    "always" => RestartPolicy::Always,
+                    other => {
+                        warnings.push(format!("restart.on_exit: unknown value {other:?}"));
+                        settings.restart.on_exit
+                    }
+                };
+            }
+            "window_ms" => match parse_u64(value) {
+                Some(ms) if ms >= 500 => settings.restart.window_ms = ms,
+                _ => warnings.push(format!("restart.window_ms: expected >=500, got {value:?}")),
+            },
+            _ => warnings.push(format!("unknown key restart.{key}")),
+        },
+        "ui" => match key {
+            "locale" => settings.ui.locale = scalar(value),
+            "open_on_start" => match parse_bool(value) {
+                Some(flag) => settings.ui.open_on_start = flag,
+                None => warnings.push(format!(
+                    "ui.open_on_start: expected true/false, got {value:?}"
+                )),
+            },
+            "mode" => settings.ui.mode = scalar(value),
+            "dark_menu" => {
+                settings.ui.dark_menu = match scalar(value).as_str() {
+                    "always" => DarkMenu::Always,
+                    "never" => DarkMenu::Never,
+                    "auto" => DarkMenu::Auto,
+                    other => {
+                        warnings.push(format!("ui.dark_menu: unknown value {other:?}"));
+                        settings.ui.dark_menu
+                    }
+                };
+            }
+            _ => warnings.push(format!("unknown key ui.{key}")),
+        },
+        "logs" => match key {
+            "max_bytes" => match parse_u64(value) {
+                Some(bytes) if bytes >= 64 * 1024 => settings.logs.max_bytes = bytes,
+                _ => warnings.push(format!("logs.max_bytes: expected >=65536, got {value:?}")),
+            },
+            "keep" => match parse_u64(value) {
+                Some(keep) if (1..=20).contains(&keep) => settings.logs.keep = keep as u32,
+                _ => warnings.push(format!("logs.keep: expected 1..20, got {value:?}")),
+            },
+            _ => warnings.push(format!("unknown key logs.{key}")),
+        },
+        other => warnings.push(format!("unknown section {other:?}")),
+    }
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    for (index, ch) in line.char_indices() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '#' => return &line[..index],
+            None => {}
+        }
+    }
+    line
+}
+
+fn scalar(value: &str) -> String {
+    let value = value.trim();
+    if value.len() >= 2 {
+        let bytes = value.as_bytes();
+        let first = bytes[0];
+        let last = bytes[value.len() - 1];
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return value[1..value.len() - 1].to_string();
+        }
+    }
+    value.to_string()
+}
+
+fn list(value: &str) -> Vec<String> {
+    let value = value.trim();
+    let inner = value
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(value);
+    inner
+        .split(',')
+        .map(|item| scalar(item.trim()))
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match scalar(value).to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_u64(value: &str) -> Option<u64> {
+    scalar(value).parse::<u64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_web_on_3080() {
+        let settings = Settings::default();
+        assert_eq!(settings.dsh.profile, "web");
+        assert_eq!(settings.dsh.port, 3080);
+        assert_eq!(settings.restart.on_exit, RestartPolicy::OnCrash);
+    }
+
+    #[test]
+    fn parses_the_sample_shape() {
+        let text = r#"
+dsh:
+  profile: web
+  port: 3090
+  args: ["--foo", "bar"]   # trailing comment
+  auto_start: false
+restart:
+  on_exit: always
+ui:
+  locale: "zh"
+  dark_menu: never
+logs:
+  max_bytes: 1048576
+"#;
+        let (settings, warnings) = parse_str(text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(settings.dsh.port, 3090);
+        assert_eq!(settings.dsh.args, vec!["--foo", "bar"]);
+        assert!(!settings.dsh.auto_start);
+        assert_eq!(settings.restart.on_exit, RestartPolicy::Always);
+        assert_eq!(settings.ui.locale, "zh");
+        assert_eq!(settings.ui.dark_menu, DarkMenu::Never);
+        assert_eq!(settings.logs.max_bytes, 1_048_576);
+    }
+
+    #[test]
+    fn comments_inside_quotes_survive() {
+        let text = "ui:\n  locale: \"a#b\"\n";
+        let (settings, warnings) = parse_str(text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(settings.ui.locale, "a#b");
+    }
+
+    #[test]
+    fn bad_values_are_reported_not_fatal() {
+        let text = "dsh:\n  port: nope\n  start_timeout_ms: 10\n";
+        let (settings, warnings) = parse_str(text);
+        assert_eq!(settings.dsh.port, 3080);
+        assert_eq!(settings.dsh.start_timeout_ms, 60_000);
+        assert_eq!(warnings.len(), 2);
+    }
+}

@@ -1,0 +1,345 @@
+//! The tray application: state, menu actions and icon refreshes.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DestroyWindow, GetSystemMetrics, SM_CXSMICON, SetTimer,
+};
+
+use crate::dsh::server::{self, Server};
+use crate::i18n::{self, Lang};
+use crate::icon::{self, IconState};
+use crate::paths;
+use crate::settings::Settings;
+use crate::state::ServerState;
+use crate::win;
+use crate::win::menu::{self, Action};
+
+const TIMER_ID: usize = 1;
+
+pub struct App {
+    pub hwnd: HWND,
+    pub settings: Settings,
+    pub lang: Lang,
+    pub config_path: PathBuf,
+    pub warnings: Vec<String>,
+    pub server: Server,
+    pub icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+    icon_state: Option<(IconState, bool)>,
+    pub autostart: bool,
+    pending_open: bool,
+}
+
+/// Mutex name scoped to "this DSH home + this profile".
+pub fn instance_name(settings: &Settings) -> String {
+    let home = match settings.dsh.home.trim() {
+        "" => paths::dsh_home().display().to_string(),
+        home => paths::expand(home),
+    };
+    let mut hasher = DefaultHasher::new();
+    home.hash(&mut hasher);
+    settings.dsh.profile.hash(&mut hasher);
+    format!("Local\\dsh-tray-{:016x}", hasher.finish())
+}
+
+pub fn run(
+    settings: Settings,
+    config_path: PathBuf,
+    warnings: Vec<String>,
+    lang: Lang,
+) -> Result<(), String> {
+    let mut app = Box::new(App::new(settings, config_path, warnings, lang));
+    let pointer = app.as_mut() as *mut App;
+    let hwnd = win::create_message_window(pointer)?;
+    app.hwnd = hwnd;
+    app.init()?;
+    win::run_message_loop();
+    drop(app);
+    Ok(())
+}
+
+impl App {
+    fn new(settings: Settings, config_path: PathBuf, warnings: Vec<String>, lang: Lang) -> Self {
+        let server = Server::stopped(&settings);
+        Self {
+            hwnd: std::ptr::null_mut(),
+            settings,
+            lang,
+            config_path,
+            warnings,
+            server,
+            icon: std::ptr::null_mut(),
+            icon_state: None,
+            autostart: false,
+            pending_open: false,
+        }
+    }
+
+    fn init(&mut self) -> Result<(), String> {
+        self.autostart = win::autostart::is_enabled();
+        self.refresh_icon(true);
+        if !win::add_icon(self.hwnd, self.icon, &self.tooltip()) {
+            return Err("无法注册托盘图标".to_string());
+        }
+        unsafe {
+            SetTimer(self.hwnd, TIMER_ID, 1000, None);
+        }
+        self.apply_theme();
+        self.server.poll();
+        self.refresh_icon(false);
+
+        if self.settings.dsh.auto_start && self.server.state() == ServerState::Stopped {
+            self.start();
+        }
+        if self.settings.ui.open_on_start && self.server.state() == ServerState::Running {
+            self.open_now();
+        }
+        Ok(())
+    }
+
+    pub fn tick(&mut self) {
+        let before = self.server.state();
+        self.server.poll();
+        let after = self.server.state();
+        if before != after {
+            self.refresh_icon(false);
+        }
+        if self.pending_open && matches!(after, ServerState::Running | ServerState::External) {
+            self.pending_open = false;
+            self.open_now();
+        }
+    }
+
+    pub fn open_ui(&mut self) {
+        match self.server.state() {
+            ServerState::Running | ServerState::External => self.open_now(),
+            ServerState::Stopped | ServerState::Failed => {
+                self.pending_open = true;
+                self.start();
+            }
+            _ => self.pending_open = true,
+        }
+    }
+
+    pub fn start(&mut self) {
+        if self.server.state().is_active() {
+            return;
+        }
+        // Something already listens on the configured port: show it as an
+        // external instance rather than spawning a second server.
+        if server::port_open(self.settings.dsh.port) {
+            self.server.mark_external(self.settings.dsh.port);
+            self.refresh_icon(true);
+            return;
+        }
+        match Server::start(&self.settings) {
+            Ok(server) => {
+                self.server = server;
+                self.refresh_icon(true);
+            }
+            Err(error) => win::fatal(&error),
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if self.server.state().is_owned() {
+            self.server.stop();
+            self.refresh_icon(true);
+        }
+    }
+
+    pub fn restart(&mut self) {
+        if !self.server.state().is_owned() {
+            return;
+        }
+        self.server.stop();
+        self.start();
+    }
+
+    pub fn dispatch(&mut self, action: Action) {
+        match action {
+            Action::Open => self.open_ui(),
+            Action::Start => self.start(),
+            Action::Stop => self.stop(),
+            Action::Restart => self.restart(),
+            Action::OpenLog => self.open_log(),
+            Action::OpenLogFolder => self.open_log_folder(),
+            Action::ToggleAutostart => self.toggle_autostart(),
+            Action::OpenConfig => self.open_config(),
+            Action::OpenDshHome => self.open_dsh_home(),
+            Action::About => self.about(),
+            Action::QuitKeep => self.quit(true),
+            Action::QuitStop => self.quit(false),
+        }
+    }
+
+    pub fn show_menu(&mut self, x: i32, y: i32) {
+        menu::show(self, x, y);
+    }
+
+    pub fn re_add_icon(&mut self) {
+        if !self.icon.is_null() {
+            win::add_icon(self.hwnd, self.icon, &self.tooltip());
+        }
+    }
+
+    pub fn apply_theme(&mut self) {
+        win::apply_dark_mode(self.hwnd, self.settings.ui.dark_menu);
+    }
+
+    fn open_now(&mut self) {
+        win::shell::open(&self.server.url());
+    }
+
+    fn toggle_autostart(&mut self) {
+        let next = !self.autostart;
+        match win::autostart::set(next) {
+            Ok(()) => self.autostart = next,
+            Err(error) => win::fatal(&error),
+        }
+    }
+
+    fn open_log(&mut self) {
+        let path = self.server.log_path().to_path_buf();
+        if path.exists() {
+            win::shell::open(&path.display().to_string());
+        } else {
+            self.open_log_folder();
+        }
+    }
+
+    fn open_log_folder(&mut self) {
+        win::shell::open(&paths::log_dir().display().to_string());
+    }
+
+    fn open_config(&mut self) {
+        if self.config_path.exists() {
+            win::shell::open(&self.config_path.display().to_string());
+        } else {
+            let parent = self
+                .config_path
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(paths::appdata_dir);
+            win::shell::open(&parent.display().to_string());
+        }
+    }
+
+    fn open_dsh_home(&mut self) {
+        let home = match self.settings.dsh.home.trim() {
+            "" => paths::dsh_home(),
+            home => PathBuf::from(paths::expand(home)),
+        };
+        win::shell::open(&home.display().to_string());
+    }
+
+    fn about(&mut self) {
+        let mut text = format!(
+            "{}\n\n版本 {}\n配置 {}",
+            i18n::t(self.lang).about_text,
+            env!("CARGO_PKG_VERSION"),
+            self.config_path.display()
+        );
+        if !self.warnings.is_empty() {
+            text.push_str("\n\n配置警告：");
+            for warning in &self.warnings {
+                text.push_str("\n· ");
+                text.push_str(warning);
+            }
+        }
+        if self.server.state() == ServerState::Failed {
+            let lines = self.server.last_lines();
+            if !lines.is_empty() {
+                text.push_str("\n\n最近的输出：");
+                for line in lines.iter().rev().take(8).rev() {
+                    text.push('\n');
+                    text.push_str(line);
+                }
+            }
+        }
+        win::about(self.hwnd, &text);
+    }
+
+    fn quit(&mut self, keep_server: bool) {
+        if keep_server {
+            self.server.detach();
+        } else {
+            self.server.stop();
+        }
+        unsafe { DestroyWindow(self.hwnd) };
+    }
+
+    pub fn status_line(&self) -> String {
+        let label = self.state_label();
+        let version = self.server.version().unwrap_or(i18n::t(self.lang).unknown);
+        let mut line = format!(
+            "DSH · {label} · {} · {version} · :{}",
+            self.server.profile(),
+            self.server.port()
+        );
+        if let Some(error) = self.server.last_error() {
+            line.push_str(" · ");
+            line.push_str(error);
+        }
+        line
+    }
+
+    fn tooltip(&self) -> String {
+        let label = self.state_label();
+        let mut text = format!(
+            "DSH · {label} · {} · :{}",
+            self.server.profile(),
+            self.server.port()
+        );
+        if self.server.state() == ServerState::Running {
+            let minutes = self.server.uptime_secs() / 60;
+            if minutes > 0 {
+                text.push_str(&format!(" · {minutes}m"));
+            }
+            if !self.server.has_token() {
+                text.push_str(" · ");
+                text.push_str(i18n::t(self.lang).no_token);
+            }
+        }
+        text
+    }
+
+    fn state_label(&self) -> &'static str {
+        let strings = i18n::t(self.lang);
+        match self.server.state() {
+            ServerState::Stopped => strings.state_stopped,
+            ServerState::Starting => strings.state_starting,
+            ServerState::Running => strings.state_running,
+            ServerState::External => strings.state_external,
+            ServerState::Restarting => strings.state_restarting,
+            ServerState::Failed => strings.state_failed,
+        }
+    }
+
+    fn refresh_icon(&mut self, force: bool) {
+        let state = match self.server.state() {
+            ServerState::Stopped => IconState::Stopped,
+            ServerState::Starting => IconState::Starting,
+            ServerState::Running => IconState::Running,
+            ServerState::External => IconState::External,
+            ServerState::Restarting => IconState::Restarting,
+            ServerState::Failed => IconState::Failed,
+        };
+        let has_token = self.server.has_token();
+        if force || self.icon_state != Some((state, has_token)) {
+            let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+            let icon = icon::create(state, has_token, size);
+            if !icon.is_null() {
+                icon::destroy(self.icon);
+                self.icon = icon;
+                self.icon_state = Some((state, has_token));
+            }
+        }
+        if !self.icon.is_null() {
+            win::update_icon(self.hwnd, self.icon, &self.tooltip(), false);
+        }
+    }
+}
