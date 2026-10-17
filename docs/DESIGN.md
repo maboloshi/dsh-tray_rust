@@ -1,0 +1,258 @@
+# dsh-tray 设计
+
+一个 Windows 原生托盘工具，用来托管本机 DeepSeek Harness（`dsh`）的 Web 服务。
+形态对标 `mihomo-tray-rs`：单个 exe、无控制台、无 WebView、Win32 原生菜单。
+
+## 1. 目标
+
+- 托盘常驻，显示服务状态（停止 / 启动中 / 运行中 / 外部实例 / 重启中 / 失败）。
+- 启动、停止、重启 `dsh`（默认 `web` profile），并保证不留孤儿 node 进程。
+- 打开**带登录令牌**的 Web UI，而不是会 401 的裸地址。
+- 兼容 dshvm：读它的版本注册表、跟随它的 `DSH_HOME`、发现它顺延后的端口。
+- 开机自启、单实例、主题跟随系统、中英文界面。
+- 两种退出语义：仅退出托盘（服务继续跑） / 退出并停止服务。
+
+## 2. 非目标（v1）
+
+- 会话列表、token 用量、任务完成/审批通知（P3，需桥接插件）。
+- 模型、provider、插件、MCP 的管理。
+- 远程 / SSH 模式。
+- 非 Web profile（`tui`、`headless`）——它们没有端口和登录链接，托盘只剩进程启停，v1 不做。
+- 独立的 Edge/Chrome 应用窗口（P2）。
+- 自更新。
+
+## 3. 关键事实
+
+这些事实决定了整个架构，改动前先复核版本。
+
+1. `dsh web` 启动后打印一行 `dsh web: <带 token 的 URL>`（`dsh-web-app/lib/index.js`）。
+2. 登录令牌由服务进程内 `randomBytes(32)` 生成并存在 `WeakMap`，**没有** CLI/env/配置入口，
+   进程重启即换新（`dsh-client-connection/lib/index.js`）。所以“自己生成固定 token”不可行。
+3. 未认证请求返回 `401` + 固定文案 `dsh web authentication required; ...`，
+   可作为“这是不是 DSH”的端口指纹。
+4. cookie 默认 30 天，且按 `host:port` 绑定；端口一变，旧 cookie 失效。
+5. dshvm 在端口被占用时会自动改用下一个空闲端口，并打印
+   `dshvm: port in use - using <port>`。托盘必须自己选口并显式 `--port`。
+6. dshvm 状态文件：`~/.dsh-versions/{versions.json,active.txt,current-bin.txt,active-data.txt}`。
+   `active-data.txt` 存在时，`dshvm exec` 用它覆盖 `DSH_HOME`。
+7. `dshvm install` 只安装/注册，不切换版本；`dshvm use` 才切换，且运行中的会话保持旧版本。
+
+## 4. 形态：launcher，而不是 sidecar
+
+托盘是服务的**父进程**（launcher 模型），不是插件里的子进程：
+
+- 托盘能启动一个“当前没有运行”的服务；
+- 服务崩溃或自重启后，托盘仍在；
+- 服务被托盘放进 Job Object，托盘被强杀时系统会一并收走 node 子树。
+
+已有的 sidecar 方案（插件启动托盘）在服务停止后无法可靠地重新启动服务，不采用。
+桥接插件只负责“把登录链接交给托盘”，不承担启停。
+
+## 5. 状态机
+
+```
+Stopped ──start()──> Starting { pid, deadline }
+                        ├─ 抓到 URL ─────────> Running { owned: true, has_token: true }
+                        ├─ 端口就绪但无 URL ─> Running { owned: true, has_token: false }
+                        ├─ 进程退出 ─────────> Failed { reason }
+                        └─ 超时 ─────────────> Failed { reason: Timeout }
+
+Stopped ──发现外部监听──> Running { owned: false, has_token: false }
+Running ──stop()──────> Stopping ──> Stopped
+Running ──进程消失────> Restarting（8s 窗口）
+Restarting ──发现新后端──> Running（重新认领）
+Restarting ──窗口超时────> Failed / Stopped（按 restart.on_exit）
+```
+
+规则：
+
+- 托盘自己发起的 stop/restart 会先置 `stop_requested`，其后的退出事件**不**触发自动拉起。
+- `restart.on_exit: on_crash`（默认）只在“未请求停止 + 非 0 退出 / 端口先消失”时生效。
+- 正常退出码 0 且没有接替进程 → `Stopped`，不自动拉起。
+- 启动超时默认 60s；超时后保留最后 20 行日志供查看。
+
+## 6. 模块划分
+
+```
+src/
+  main.rs            单实例、窗口与消息循环入口
+  app.rs             托盘回调、菜单动作、状态刷新
+  state.rs           ServerState / Status / 状态迁移
+  settings.rs        tray.yml 极简 YAML 解析
+  i18n.rs            zh-CN / en 文案
+  icon.rs            GDI/DIB 直接绘制状态图标
+  instance.rs        命名互斥
+  paths.rs           配置/日志/缓存路径，%NAME% 展开
+  dsh/
+    mod.rs
+    target.rs        解析 node.exe + bin.js + DSH_HOME
+    server.rs        子进程、Job、stdout 抓 URL、日志
+    versions.rs      dshvm 注册表读取（P2）
+    discover.rs      端口枚举 + 401 指纹（P2）
+    token.rs         DPAPI 缓存（P2）
+  win/
+    mod.rs           隐藏窗口、托盘图标、消息循环、主题
+    menu.rs          弹出菜单构建与动作映射
+    autostart.rs     HKCU Run
+    shell.rs         ShellExecuteW
+```
+
+## 7. 启动 / 停止 / 重启
+
+启动：
+
+1. 解析目标（见 §8）。
+2. 选端口：从 `dsh.port` 开始，绑定 `127.0.0.1` 试占，顺延最多 100 个。
+3. `node <bin.js> --profile <profile> --no-open --port <port>`，`CREATE_NO_WINDOW`，
+   stdout/stderr 重定向；设置 dshvm 的 `DSH_HOME`。
+4. 创建 Job Object（`KILL_ON_JOB_CLOSE`），`AssignProcessToJobObject`。
+5. 读线程逐行落日志，解析 `dsh web: ` 行得到 token URL（只在内存 + DPAPI 缓存）。
+6. 端口就绪 / URL 出现后进入 Running。
+
+停止：
+
+- `TerminateJobObject` 结束整棵子树；等待句柄；关闭 Job；状态回 Stopped。
+- 不做优雅信号：Windows 上没有可靠的跨进程 Ctrl+C 投递；DSH 会话按条落盘，重启可恢复。
+  若实测发现丢数据，再设计“先空闲再停”的路径。
+
+重启：stop + start，并重新抓取 token。
+
+## 8. 目标解析
+
+优先级：
+
+1. `dsh.command`（显式 bin.js 路径）+ `dsh.node`；
+2. dshvm `current-bin.txt`，`DSH_HOME` 取 `active-data.txt`（若存在）；
+3. PATH 上 `dsh` 反推 `node_modules/@deepseek-ai/dsh/lib/bin.js`；
+4. npm 全局 / npx 缓存兜底。
+
+永远 spawn `node.exe + bin.js`，不走 `dsh.ps1` / `.cmd` shim。
+
+## 9. 令牌获取（三条路）
+
+1. **stdout 抓取（v1 默认）**：托盘自己启动时最可靠。
+2. **DPAPI 缓存（v1）**：`%LOCALAPPDATA%\dsh-tray\session.bin`，
+   保存 `{pid, process_start_time, port, url}`；托盘重启后校验 PID + 启动时间仍匹配则复用。
+   服务重启即失效。
+3. **桥接插件（P2）**：插件在服务进程内通过
+   `connection.authenticatedUrl(webApp.getAdvertisedUrl())` 得到 URL，
+   经命名管道交给托盘；只写不含 token 的指针文件。
+
+## 10. 桥接插件契约（P2）
+
+```
+指针（无 token）：%DSH_HOME%\dsh-tray\bridges\<profile>\<pid>.json
+  {"v":1,"pid":1234,"pipe":"dsh-tray-bridge-v1-<sid8>-1234","port":3080,"startedAt":...}
+
+管道：\\.\pipe\dsh-tray-bridge-v1-<sid8>-<pid>   ACL 仅当前用户
+请求：{"v":1,"cmd":"session"}
+应答：{"v":1,"pid":1234,"port":3080,"url":"http://127.0.0.1:3080/?token=..."}
+```
+
+托盘校验：PID 存活、端口确实属于该 PID、URL 为 loopback + http(s)、端口与 PID 一致、
+命令行是 `dsh ... <profile>`。任一不符即丢弃并回退到 stdout/缓存。
+
+桥接插件能力边界：只读、只回答 session、不执行命令、不联网、不落盘 token。
+
+## 11. 托盘图标
+
+外圈 = 服务状态，中心点 = 是否有可用 token；每个 DPI 现画 16/20/24/32/40/48/64。
+
+| 状态 | 外圈 | 中心 | Tooltip |
+|---|---|---|---|
+| 已停止 | 灰 `#9AA0A6` | 无 | `DSH 已停止 · 点击启动` |
+| 启动中 | 琥珀 `#E0A02C` | 呼吸点 | `正在启动… :3080` |
+| 运行中（自有） | 绿 `#2EAE5E` | 实心 | `运行中 · 0.2.1-rc.2 · :3080 · 12m` |
+| 运行中（外部） | 蓝 `#1A73E8` | 空心 | `运行中（外部）· 无登录令牌` |
+| 重启中 | 琥珀 | 静态双箭头 | `正在重启…` |
+| 失败 | 红 `#D64A4A` | 叉 | `启动失败 · 查看日志` |
+
+Explorer 重启后响应 `TaskbarCreated` 重新注册；只有“启动中”用 2s 定时器做呼吸，其余静止。
+
+## 12. 菜单
+
+```
+DSH · 运行中 · web · 0.2.1-rc.2 · :3080     [禁用]
+打开 Web UI
+复制登录链接
+────────
+启动 / 停止 / 重启
+查看日志 ▶  打开日志 / 打开所在目录
+────────
+开机自启 ✓
+更多 ▶  打开 tray.yml / 打开 DSH 配置目录 / 关于
+退出 ▶  仅退出托盘 / 退出并停止服务
+```
+
+外部实例时“打开 Web UI”可用但会提示无令牌；“复制登录链接”置灰。
+
+## 13. 控制面（P2）
+
+`dsh-tray.exe status --json | open | start | stop | restart | quit [--keep-server]`，
+通过命名管道 `\\.\pipe\dsh-tray-v1-<hash>` 发 JSON Lines，一问一答。
+ACL 仅当前用户；不提供任意命令执行；`status` 不返回 token。
+
+## 14. 配置 `tray.yml`
+
+exe 同目录优先（非空文件），否则 `%APPDATA%\dsh-tray\tray.yml`。
+
+```yaml
+dsh:
+  command: ""          # 显式 bin.js；空 = 自动发现
+  node: ""             # 空 = PATH 上的 node.exe
+  profile: web         # 仅支持提供 Web UI 的 profile
+  port: 3080
+  home: ""             # 空 = dshvm active-data / 继承环境
+  args: []             # 额外参数
+  auto_start: true
+  start_timeout_ms: 60000
+restart:
+  on_exit: on_crash    # never | on_crash | always
+  window_ms: 8000
+ui:
+  locale: ""           # 空 = 跟随系统
+  open_on_start: true
+  mode: browser        # browser（v1）；app_window 为 P2
+  dark_menu: auto      # auto | always | never
+logs:
+  max_bytes: 4194304
+  keep: 3
+```
+
+## 15. 更新渠道（P2）
+
+- `update.channel: latest | next | newest | pinned`，默认 `latest`。
+- `newest` 在 `latest` / `next` / `alpha` 三个 dist-tag 里取最高 semver（含 alpha）。
+- 检查 `https://registry.npmjs.org/-/package/@deepseek-ai/dsh/dist-tags`，24h 缓存。
+- 应用：`dshvm install <version>` → `dshvm use <version>` → 重启；只升不降，回退走版本菜单。
+
+## 16. 技术选型
+
+- Rust 2024，MSRV 1.85，`windows-sys 0.61` + `serde_json` + `winreg`。
+- 不引入 tokio、WebView、HTTP 客户端、YAML crate。
+- 子进程用 `std::process::Command` + `creation_flags(CREATE_NO_WINDOW)`；
+  Job Object、托盘、菜单、GDI 用 windows-sys。
+- 图标直接写 32bpp DIB 像素，`CreateIconIndirect`，不做位图缩放。
+
+## 17. 里程碑
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| P0 | 骨架、单实例、托盘/菜单/图标状态、自启、两种退出、配置解析 | 本次落地 |
+| P1 | 目标解析、Job、stdout 抓 token、动态端口、外部发现、手动启停 | 新对话继续 |
+| P2 | 版本菜单、更新渠道、桥接管道、控制面 CLI、应用窗口 | 待排 |
+| P3 | 会话/用量/通知（经桥接插件） | 待排 |
+
+## 18. 风险
+
+- `dsh web:` 与 `--no-open` 是内部契约，可能变；解析失败时回退“打开裸地址 + 提示”。
+- 硬杀进程可能中断进行中的工具调用；先实测，必要时补“空闲检测”。
+- 同机多 dshvm isolated home：v1 以配置的 `DSH_HOME` 为准，按 `home + profile` 隔离互斥。
+- 外部实例无 token 时只能依赖 30 天 cookie；文档必须写清楚。
+
+## 19. 测试
+
+- `settings` 解析：默认值、嵌套、引号、内联列表、注释。
+- `target`：dshvm 指针、PATH 反推、DSH_HOME 覆盖。
+- `server`：URL 行解析、端口顺延、退出码分类。
+- `icon`：像素绘制边界（16/32）无越界。
