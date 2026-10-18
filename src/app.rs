@@ -12,6 +12,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::dsh::discover::{self, Endpoint, OtherInstance, OtherReason};
 use crate::dsh::server::{self, Server};
+use crate::dsh::token;
 use crate::i18n::{self, Lang};
 use crate::icon::{self, IconState};
 use crate::paths;
@@ -154,7 +155,8 @@ impl App {
                 Endpoint::Dsh(instance) => {
                     self.port_blocked = false;
                     self.external_pid = Some(instance.pid);
-                    self.server.mark_external(&instance);
+                    let cached = token::load_for(&instance);
+                    self.server.mark_external(&instance, cached);
                     self.refresh_icon(true);
                     return;
                 }
@@ -248,7 +250,8 @@ impl App {
                 if self.server.state() != ServerState::External
                     || self.server.port() != instance.port
                 {
-                    self.server.mark_external(&instance);
+                    let cached = token::load_for(&instance);
+                    self.server.mark_external(&instance, cached);
                     self.refresh_icon(true);
                 }
             }

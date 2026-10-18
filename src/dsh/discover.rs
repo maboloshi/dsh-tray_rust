@@ -211,6 +211,22 @@ pub fn process_info(pid: u32) -> Result<ProcessInfo, String> {
     }
 }
 
+/// Read only the creation time of a process, for token-cache validation.
+pub fn process_created(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let created = query_created(handle);
+        CloseHandle(handle);
+        created
+    }
+}
+
 /// Check `node ...\@deepseek-ai\dsh\lib\bin.js <profile>` in either the
 /// positional `dsh web` or the explicit `dsh --profile web` form.
 pub fn command_line_matches(command_line: &str, profile: &str) -> bool {

@@ -21,6 +21,7 @@ use windows_sys::Win32::System::JobObjects::{
 };
 
 use crate::dsh::target;
+use crate::dsh::token;
 use crate::paths;
 use crate::settings::Settings;
 use crate::state::ServerState;
@@ -31,6 +32,8 @@ const MAX_LINES: usize = 40;
 pub struct Server {
     child: Option<Child>,
     job: HANDLE,
+    pid: Option<u32>,
+    created: Option<u64>,
     port: u16,
     profile: String,
     version: Option<String>,
@@ -41,6 +44,7 @@ pub struct Server {
     deadline: Option<Instant>,
     state: ServerState,
     stop_requested: bool,
+    cache_attempted: bool,
     last_error: Option<String>,
 }
 
@@ -50,6 +54,8 @@ impl Server {
         Self {
             child: None,
             job: std::ptr::null_mut(),
+            pid: None,
+            created: None,
             port: settings.dsh.port,
             profile: settings.dsh.profile.clone(),
             version: None,
@@ -60,6 +66,7 @@ impl Server {
             deadline: None,
             state: ServerState::Stopped,
             stop_requested: false,
+            cache_attempted: false,
             last_error: None,
         }
     }
@@ -103,6 +110,9 @@ impl Server {
                 ));
             }
         };
+        let pid = child.id();
+        let created = crate::dsh::discover::process_created(pid);
+        token::clear();
 
         // Nested jobs are supported on Windows 8+, but a process may already be in
         // a job that forbids nesting; failing here only costs the kill-on-close
@@ -139,6 +149,8 @@ impl Server {
         Ok(Self {
             child: Some(child),
             job,
+            pid: Some(pid),
+            created,
             port,
             profile: target.profile,
             version: target.version,
@@ -149,6 +161,7 @@ impl Server {
             deadline: Some(Instant::now() + Duration::from_millis(settings.dsh.start_timeout_ms)),
             state: ServerState::Starting,
             stop_requested: false,
+            cache_attempted: false,
             last_error: None,
         })
     }
@@ -161,8 +174,12 @@ impl Server {
                 Ok(Some(status)) => {
                     let code = status.code();
                     self.child = None;
+                    self.pid = None;
+                    self.created = None;
                     self.cleanup_job();
                     self.started_at = None;
+                    token::clear();
+                    self.cache_attempted = false;
                     if self.stop_requested {
                         next = ServerState::Stopped;
                     } else {
@@ -198,6 +215,24 @@ impl Server {
             };
         }
         self.state = next;
+        if self.state == ServerState::Running {
+            self.cache_token();
+        }
+    }
+
+    fn cache_token(&mut self) {
+        if self.cache_attempted {
+            return;
+        }
+        let Some(url) = self.token_url() else {
+            return;
+        };
+        let (Some(pid), Some(created)) = (self.pid, self.created) else {
+            self.cache_attempted = true;
+            return;
+        };
+        self.cache_attempted = true;
+        let _ = token::save(pid, created, self.port, &url);
     }
 
     pub fn stop(&mut self) {
@@ -214,6 +249,10 @@ impl Server {
         if let Ok(mut token) = self.token.lock() {
             *token = None;
         }
+        token::clear();
+        self.pid = None;
+        self.created = None;
+        self.cache_attempted = false;
         self.started_at = None;
         self.state = ServerState::Stopped;
         self.stop_requested = false;
@@ -236,16 +275,25 @@ impl Server {
             self.job = std::ptr::null_mut();
         }
         self.child = None;
+        self.pid = None;
+        self.created = None;
         self.state = ServerState::Stopped;
     }
 
-    pub fn mark_external(&mut self, instance: &crate::dsh::discover::DshInstance) {
+    pub fn mark_external(
+        &mut self,
+        instance: &crate::dsh::discover::DshInstance,
+        cached_url: Option<String>,
+    ) {
         self.port = instance.port;
+        self.pid = Some(instance.pid);
+        self.created = instance.created;
         self.state = ServerState::External;
         self.started_at = None;
         self.last_error = None;
+        self.cache_attempted = true;
         if let Ok(mut token) = self.token.lock() {
-            *token = None;
+            *token = cached_url;
         }
     }
 
@@ -255,6 +303,10 @@ impl Server {
         self.state = ServerState::Failed;
         self.started_at = None;
         self.last_error = Some(reason);
+        if let Ok(mut token) = self.token.lock() {
+            *token = None;
+        }
+        token::clear();
     }
 
     /// Return to Stopped after an external instance or port conflict disappears.
@@ -262,9 +314,13 @@ impl Server {
         self.state = ServerState::Stopped;
         self.started_at = None;
         self.last_error = None;
+        self.pid = None;
+        self.created = None;
+        self.cache_attempted = false;
         if let Ok(mut token) = self.token.lock() {
             *token = None;
         }
+        token::clear();
     }
 
     fn cleanup_job(&mut self) {
@@ -335,6 +391,9 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         if !self.job.is_null() {
+            // Closing a kill-on-close job also ends the service, so its cached
+            // token can never be valid again.
+            token::clear();
             unsafe { CloseHandle(self.job) };
             self.job = std::ptr::null_mut();
         }
@@ -378,9 +437,10 @@ fn spawn_reader<R: Read + Send + 'static>(
                 Ok(0) => break,
                 Ok(_) => {
                     let text = line.trim_end_matches(['\r', '\n']).to_string();
+                    let logged = redact_line(&text);
                     if let Some(file) = &log {
                         if let Ok(mut file) = file.lock() {
-                            let _ = writeln!(file, "{text}");
+                            let _ = writeln!(file, "{logged}");
                         }
                     }
                     if let Some(token) = &token {
@@ -397,7 +457,7 @@ fn spawn_reader<R: Read + Send + 'static>(
                             lines.pop_front();
                         }
                         // Keep the ring bounded even for a pathological line.
-                        lines.push_back(text.chars().take(2000).collect());
+                        lines.push_back(logged.chars().take(2000).collect());
                     }
                 }
                 Err(_) => break,
@@ -414,6 +474,42 @@ pub fn parse_url_line(line: &str) -> Option<String> {
         Some(url.to_string())
     } else {
         None
+    }
+}
+
+/// The token-bearing URL may be parsed in memory but never logged or shown.
+pub fn redact_line(line: &str) -> String {
+    if let Some(url) = parse_url_line(line) {
+        return line.replacen(&url, "<redacted>", 1);
+    }
+
+    // Defensive fallback for a URL printed outside the documented prefix.
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(index) = next_url_start(rest) {
+        out.push_str(&rest[..index]);
+        let tail = &rest[index..];
+        let end = tail
+            .find(|ch: char| ch.is_whitespace())
+            .unwrap_or(tail.len());
+        let candidate = &tail[..end];
+        if candidate.contains("token=") {
+            out.push_str("<redacted>");
+        } else {
+            out.push_str(candidate);
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn next_url_start(value: &str) -> Option<usize> {
+    match (value.find("http://"), value.find("https://")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
 }
 
@@ -481,6 +577,27 @@ mod tests {
         );
         assert_eq!(parse_url_line("dsh web: opening the browser"), None);
         assert_eq!(parse_url_line("noise"), None);
+    }
+
+    #[test]
+    fn never_logs_the_authenticated_url() {
+        assert_eq!(
+            redact_line("dsh web: http://127.0.0.1:3080/?token=secret"),
+            "dsh web: <redacted>"
+        );
+        assert_eq!(
+            redact_line("unexpected http://127.0.0.1:3080/?token=secret here"),
+            "unexpected <redacted> here"
+        );
+        assert_eq!(
+            redact_line("see https://example.com/docs for details"),
+            "see https://example.com/docs for details"
+        );
+        assert_eq!(
+            redact_line("dsh web: opening the browser"),
+            "dsh web: opening the browser"
+        );
+        assert_eq!(redact_line("plain output"), "plain output");
     }
 
     #[test]
