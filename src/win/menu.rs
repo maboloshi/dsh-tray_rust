@@ -81,7 +81,14 @@ impl Menu {
 
         let exit = menu.submenu(strings.exit_menu);
         menu.item(exit, strings.exit_keep, Action::QuitKeep, true);
-        menu.item(exit, strings.exit_stop, Action::QuitStop, true);
+        // The tray never terminates an external service (D9), so offering
+        // "exit and stop" there would be a lie.
+        menu.item(
+            exit,
+            strings.exit_stop,
+            Action::QuitStop,
+            state != crate::state::ServerState::External,
+        );
 
         Some(menu)
     }
