@@ -15,15 +15,16 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, HICON, MSG, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetWindowLongPtrW, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_POPUP,
+    GetWindowLongPtrW, HICON, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage, WM_APP, WM_CONTEXTMENU,
+    WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_POPUP,
 };
 
 use crate::app::App;
 use crate::settings::DarkMenu;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
+pub const WM_UPDATE_EVENT: u32 = WM_APP + 2;
 const TRAY_ID: u32 = 1;
 
 /// The event a keyboard activation sends besides `NIN_SELECT`. `windows-sys`
@@ -104,6 +105,13 @@ pub fn remove_icon(hwnd: HWND) {
         data.hWnd = hwnd;
         data.uID = TRAY_ID;
         Shell_NotifyIconW(NIM_DELETE, &data);
+    }
+}
+
+/// Wake the UI thread after an update worker finishes.
+pub fn post_update_event(hwnd: HWND) {
+    unsafe {
+        PostMessageW(hwnd, WM_UPDATE_EVENT, 0, 0);
     }
 }
 
@@ -252,6 +260,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_TIMER => {
                 (*app).tick();
+                0
+            }
+            WM_UPDATE_EVENT => {
+                (*app).on_update_event();
                 0
             }
             WM_DESTROY => {

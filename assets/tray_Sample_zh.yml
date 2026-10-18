@@ -28,3 +28,6 @@ ui:
 logs:
   max_bytes: 4194304
   keep: 3
+
+update:
+  channel: latest       # latest | next | newest | pinned

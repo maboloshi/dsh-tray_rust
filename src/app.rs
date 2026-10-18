@@ -3,6 +3,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HWND;
@@ -13,16 +14,25 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::dsh::discover::{self, Endpoint, OtherInstance, OtherReason};
 use crate::dsh::server::{self, Server};
 use crate::dsh::token;
+use crate::dsh::{update, versions};
 use crate::i18n::{self, Lang};
 use crate::icon::{self, IconState};
 use crate::paths;
-use crate::settings::Settings;
+use crate::settings::{Settings, UpdateChannel};
 use crate::state::ServerState;
 use crate::win;
 use crate::win::menu::{self, Action};
 
 const TIMER_ID: usize = 1;
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(3);
+
+enum UpdateEvent {
+    Checked(Result<update::CachedTags, String>),
+    Installed {
+        version: String,
+        result: Result<(), String>,
+    },
+}
 
 pub struct App {
     pub hwnd: HWND,
@@ -40,6 +50,13 @@ pub struct App {
     external_pid: Option<u32>,
     rapid_restarts: u32,
     rapid_restart_since: Option<Instant>,
+    pub dshvm: Option<versions::Dshvm>,
+    pub installed: versions::Installed,
+    pub update_tags: Option<update::TagInfo>,
+    pub update_target: Option<String>,
+    pub update_checking: bool,
+    pub update_installing: bool,
+    update_events: Arc<Mutex<Option<UpdateEvent>>>,
 }
 
 /// Mutex name scoped to "this DSH home + this profile".
@@ -73,6 +90,18 @@ pub fn run(
 impl App {
     fn new(settings: Settings, config_path: PathBuf, warnings: Vec<String>, lang: Lang) -> Self {
         let server = Server::stopped(&settings);
+        let dshvm = versions::Dshvm::discover(&settings);
+        let installed = versions::read_installed();
+        let update_tags = if settings.update.channel == UpdateChannel::Pinned {
+            None
+        } else {
+            update::load_cache()
+                .filter(update::is_fresh)
+                .map(|cached| cached.tags)
+        };
+        let update_target = update_tags.as_ref().and_then(|tags| {
+            update::upgrade_target(installed.active.as_deref(), tags, settings.update.channel)
+        });
         Self {
             hwnd: std::ptr::null_mut(),
             settings,
@@ -89,6 +118,13 @@ impl App {
             external_pid: None,
             rapid_restarts: 0,
             rapid_restart_since: None,
+            dshvm,
+            installed,
+            update_tags,
+            update_target,
+            update_checking: false,
+            update_installing: false,
+            update_events: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -358,6 +394,151 @@ impl App {
         self.start_with_notice(true);
     }
 
+    fn use_version(&mut self, index: usize) {
+        let Some(version) = self.installed.versions.get(index).cloned() else {
+            return;
+        };
+        if self.installed.active.as_deref() == Some(version.as_str()) {
+            return;
+        }
+        let strings = i18n::t(self.lang);
+        let Some(dshvm) = self.dshvm.clone() else {
+            win::warning(strings.no_dshvm);
+            return;
+        };
+        match dshvm.switch(&version) {
+            Ok(()) => {
+                self.installed = versions::read_installed();
+                self.refresh_update_target();
+                if self.server.state().is_owned() {
+                    self.restart();
+                } else if self.server.state() == ServerState::External {
+                    win::warning(strings.external_version_hint);
+                }
+            }
+            Err(error) => {
+                win::warning(&format!("{}\n\n{error}", strings.switch_failed));
+            }
+        }
+    }
+
+    fn check_update(&mut self) {
+        if self.update_checking || self.update_installing {
+            return;
+        }
+        let strings = i18n::t(self.lang);
+        if self.dshvm.is_none() {
+            win::warning(strings.no_dshvm);
+            return;
+        }
+        if self.settings.update.channel == UpdateChannel::Pinned {
+            return;
+        }
+        self.update_checking = true;
+        let events = Arc::clone(&self.update_events);
+        let hwnd = self.hwnd as isize;
+        std::thread::spawn(move || {
+            let result = update::check();
+            if let Ok(mut slot) = events.lock() {
+                *slot = Some(UpdateEvent::Checked(result));
+            }
+            win::post_update_event(hwnd as HWND);
+        });
+    }
+
+    fn install_update(&mut self) {
+        if self.update_checking || self.update_installing {
+            return;
+        }
+        let strings = i18n::t(self.lang);
+        let Some(version) = self.update_target.clone() else {
+            return;
+        };
+        let Some(dshvm) = self.dshvm.clone() else {
+            win::warning(strings.no_dshvm);
+            return;
+        };
+        self.update_installing = true;
+        let events = Arc::clone(&self.update_events);
+        let log = paths::log_dir().join("update.log");
+        let hwnd = self.hwnd as isize;
+        std::thread::spawn(move || {
+            let result = update::install_and_switch(&dshvm, &version, &log);
+            if let Ok(mut slot) = events.lock() {
+                *slot = Some(UpdateEvent::Installed { version, result });
+            }
+            win::post_update_event(hwnd as HWND);
+        });
+    }
+
+    pub fn on_update_event(&mut self) {
+        let event = self
+            .update_events
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(event) = event else {
+            return;
+        };
+        let strings = i18n::t(self.lang);
+        match event {
+            UpdateEvent::Checked(Ok(cached)) => {
+                self.update_checking = false;
+                self.update_tags = Some(cached.tags);
+                self.refresh_update_target();
+                match &self.update_target {
+                    Some(target) => {
+                        win::about(
+                            self.hwnd,
+                            &format!("{}\n\n{target}", strings.update_available),
+                        );
+                    }
+                    None => win::about(self.hwnd, strings.up_to_date),
+                }
+            }
+            UpdateEvent::Checked(Err(error)) => {
+                self.update_checking = false;
+                win::warning(&format!("{}\n\n{error}", strings.check_failed));
+            }
+            UpdateEvent::Installed { version, result } => {
+                self.update_installing = false;
+                match result {
+                    Ok(()) => {
+                        self.installed = versions::read_installed();
+                        self.refresh_update_target();
+                        if self.server.state().is_owned() {
+                            self.restart();
+                        } else if self.server.state() == ServerState::External {
+                            win::warning(strings.external_version_hint);
+                        }
+                        win::about(
+                            self.hwnd,
+                            &format!("{}\n\n{version}", strings.update_installed),
+                        );
+                    }
+                    Err(error) => {
+                        win::warning(&format!("{} {version}\n\n{error}", strings.update_failed));
+                    }
+                }
+            }
+        }
+    }
+
+    fn refresh_update_target(&mut self) {
+        let active = self
+            .installed
+            .active
+            .clone()
+            .or_else(|| self.server.version().map(str::to_string));
+        self.update_target = if self.settings.update.channel == UpdateChannel::Pinned {
+            None
+        } else {
+            self.update_tags.as_ref().and_then(|tags| {
+                update::upgrade_target(active.as_deref(), tags, self.settings.update.channel)
+            })
+        };
+    }
+
     pub fn dispatch(&mut self, action: Action) {
         match action {
             Action::Open => self.open_ui(),
@@ -369,6 +550,9 @@ impl App {
             Action::ToggleAutostart => self.toggle_autostart(),
             Action::OpenConfig => self.open_config(),
             Action::OpenDshHome => self.open_dsh_home(),
+            Action::UseVersion(index) => self.use_version(index),
+            Action::CheckUpdate => self.check_update(),
+            Action::InstallUpdate => self.install_update(),
             Action::About => self.about(),
             Action::QuitKeep => self.quit(true),
             Action::QuitStop => self.quit(false),

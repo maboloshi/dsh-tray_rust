@@ -14,6 +14,7 @@ pub struct Settings {
     pub restart: Restart,
     pub ui: Ui,
     pub logs: Logs,
+    pub update: Update,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +68,19 @@ pub struct Logs {
     pub keep: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateChannel {
+    Latest,
+    Next,
+    Newest,
+    Pinned,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Update {
+    pub channel: UpdateChannel,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -93,6 +107,9 @@ impl Default for Settings {
             logs: Logs {
                 max_bytes: 4 * 1024 * 1024,
                 keep: 3,
+            },
+            update: Update {
+                channel: UpdateChannel::Latest,
             },
         }
     }
@@ -239,6 +256,21 @@ fn apply(
             },
             _ => warnings.push(format!("unknown key logs.{key}")),
         },
+        "update" => match key {
+            "channel" => {
+                settings.update.channel = match scalar(value).as_str() {
+                    "latest" => UpdateChannel::Latest,
+                    "next" => UpdateChannel::Next,
+                    "newest" => UpdateChannel::Newest,
+                    "pinned" => UpdateChannel::Pinned,
+                    other => {
+                        warnings.push(format!("update.channel: unknown value {other:?}"));
+                        settings.update.channel
+                    }
+                };
+            }
+            _ => warnings.push(format!("unknown key update.{key}")),
+        },
         other => warnings.push(format!("unknown section {other:?}")),
     }
 }
@@ -305,6 +337,7 @@ mod tests {
         assert_eq!(settings.dsh.profile, "web");
         assert_eq!(settings.dsh.port, 3080);
         assert_eq!(settings.restart.on_exit, RestartPolicy::OnCrash);
+        assert_eq!(settings.update.channel, UpdateChannel::Latest);
     }
 
     #[test]
@@ -322,6 +355,8 @@ ui:
   dark_menu: never
 logs:
   max_bytes: 1048576
+update:
+  channel: newest
 "#;
         let (settings, warnings) = parse_str(text);
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -332,6 +367,7 @@ logs:
         assert_eq!(settings.ui.locale, "zh");
         assert_eq!(settings.ui.dark_menu, DarkMenu::Never);
         assert_eq!(settings.logs.max_bytes, 1_048_576);
+        assert_eq!(settings.update.channel, UpdateChannel::Newest);
     }
 
     #[test]

@@ -20,6 +20,9 @@ pub enum Action {
     ToggleAutostart,
     OpenConfig,
     OpenDshHome,
+    UseVersion(usize),
+    CheckUpdate,
+    InstallUpdate,
     About,
     QuitKeep,
     QuitStop,
@@ -27,7 +30,6 @@ pub enum Action {
 
 struct Menu {
     root: HMENU,
-    submenus: Vec<HMENU>,
     actions: Vec<Action>,
 }
 
@@ -39,7 +41,6 @@ impl Menu {
         }
         let mut menu = Self {
             root,
-            submenus: Vec::new(),
             actions: Vec::new(),
         };
         let strings = i18n::t(app.lang);
@@ -77,6 +78,54 @@ impl Menu {
         let more = menu.submenu(strings.more_menu);
         menu.item(more, strings.open_config, Action::OpenConfig, true);
         menu.item(more, strings.open_dsh_home, Action::OpenDshHome, true);
+
+        let versions = menu.submenu_at(more, strings.version_menu);
+        if app.dshvm.is_some() {
+            if app.installed.versions.is_empty() {
+                menu.disabled_at(versions, strings.no_versions);
+            } else {
+                for (index, version) in app.installed.versions.iter().enumerate() {
+                    menu.checked_at(
+                        versions,
+                        version,
+                        Action::UseVersion(index),
+                        app.installed.active.as_deref() == Some(version.as_str()),
+                    );
+                }
+            }
+            menu.separator_at(versions);
+            if app.settings.update.channel == crate::settings::UpdateChannel::Pinned {
+                menu.disabled_at(versions, strings.pinned_channel);
+            } else if app.update_checking || app.update_installing {
+                if app.update_installing {
+                    if let Some(target) = &app.update_target {
+                        menu.disabled_at(
+                            versions,
+                            &format!("{} {target}", strings.installing_update),
+                        );
+                    } else {
+                        menu.disabled_at(versions, strings.installing_update);
+                    }
+                } else {
+                    menu.disabled_at(versions, strings.checking_update);
+                }
+            } else {
+                menu.item(versions, strings.check_update, Action::CheckUpdate, true);
+                if let Some(target) = &app.update_target {
+                    menu.item(
+                        versions,
+                        &format!("{} {target}", strings.install_update),
+                        Action::InstallUpdate,
+                        true,
+                    );
+                } else if app.update_tags.is_some() {
+                    menu.disabled_at(versions, strings.up_to_date);
+                }
+            }
+        } else {
+            menu.disabled_at(versions, strings.no_dshvm);
+        }
+
         menu.item(more, strings.about, Action::About, true);
 
         let exit = menu.submenu(strings.exit_menu);
@@ -104,35 +153,50 @@ impl Menu {
     }
 
     fn checked(&mut self, text: &str, action: Action, checked: bool) {
+        self.checked_at(self.root, text, action, checked);
+    }
+
+    fn checked_at(&mut self, target: HMENU, text: &str, action: Action, checked: bool) {
         self.actions.push(action);
         let id = self.actions.len();
         let flags = MF_STRING | if checked { MF_CHECKED } else { 0 };
         let text = wide(text);
         unsafe {
-            AppendMenuW(self.root, flags, id, text.as_ptr());
+            AppendMenuW(target, flags, id, text.as_ptr());
         }
     }
 
     fn disabled(&mut self, text: &str) {
+        self.disabled_at(self.root, text);
+    }
+
+    fn disabled_at(&mut self, target: HMENU, text: &str) {
         let text = wide(text);
         unsafe {
-            AppendMenuW(self.root, MF_STRING | MF_DISABLED, 0, text.as_ptr());
+            AppendMenuW(target, MF_STRING | MF_DISABLED, 0, text.as_ptr());
         }
     }
 
     fn separator(&mut self) {
+        self.separator_at(self.root);
+    }
+
+    fn separator_at(&mut self, target: HMENU) {
         unsafe {
-            AppendMenuW(self.root, MF_SEPARATOR, 0, std::ptr::null());
+            AppendMenuW(target, MF_SEPARATOR, 0, std::ptr::null());
         }
     }
 
     fn submenu(&mut self, text: &str) -> HMENU {
+        self.submenu_at(self.root, text)
+    }
+
+    fn submenu_at(&mut self, parent: HMENU, text: &str) -> HMENU {
         let submenu = unsafe { CreatePopupMenu() };
         let label = wide(text);
         unsafe {
-            AppendMenuW(self.root, MF_POPUP, submenu as usize, label.as_ptr());
+            AppendMenuW(parent, MF_POPUP, submenu as usize, label.as_ptr());
         }
-        self.submenus.push(submenu);
         submenu
     }
 
@@ -144,9 +208,7 @@ impl Menu {
     }
 
     fn destroy(self) {
-        for submenu in self.submenus {
-            unsafe { DestroyMenu(submenu) };
-        }
+        // DestroyMenu also releases every attached submenu.
         unsafe { DestroyMenu(self.root) };
     }
 }
