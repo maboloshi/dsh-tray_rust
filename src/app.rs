@@ -3,12 +3,14 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GetSystemMetrics, SM_CXSMICON, SetTimer,
 };
 
+use crate::dsh::discover::{self, Endpoint, OtherInstance, OtherReason};
 use crate::dsh::server::{self, Server};
 use crate::i18n::{self, Lang};
 use crate::icon::{self, IconState};
@@ -19,6 +21,7 @@ use crate::win;
 use crate::win::menu::{self, Action};
 
 const TIMER_ID: usize = 1;
+const DISCOVERY_INTERVAL: Duration = Duration::from_secs(3);
 
 pub struct App {
     pub hwnd: HWND,
@@ -31,6 +34,9 @@ pub struct App {
     icon_state: Option<(IconState, bool)>,
     pub autostart: bool,
     pending_open: bool,
+    last_discovery: Instant,
+    port_blocked: bool,
+    external_pid: Option<u32>,
 }
 
 /// Mutex name scoped to "this DSH home + this profile".
@@ -75,6 +81,9 @@ impl App {
             icon_state: None,
             autostart: false,
             pending_open: false,
+            last_discovery: Instant::now(),
+            port_blocked: false,
+            external_pid: None,
         }
     }
 
@@ -90,9 +99,10 @@ impl App {
         self.apply_theme();
         self.server.poll();
         self.refresh_icon(false);
+        self.discover_external(false);
 
         if self.settings.dsh.auto_start && self.server.state() == ServerState::Stopped {
-            self.start();
+            self.start_with_notice(false);
         }
         if self.settings.ui.open_on_start && self.server.state() == ServerState::Running {
             self.open_now();
@@ -111,11 +121,16 @@ impl App {
             self.pending_open = false;
             self.open_now();
         }
+        self.maybe_discover();
     }
 
     pub fn open_ui(&mut self) {
         match self.server.state() {
-            ServerState::Running | ServerState::External => self.open_now(),
+            ServerState::Running => self.open_now(),
+            ServerState::External => {
+                win::warning(i18n::t(self.lang).external_open_hint);
+                self.open_now();
+            }
             ServerState::Stopped | ServerState::Failed => {
                 self.pending_open = true;
                 self.start();
@@ -125,28 +140,152 @@ impl App {
     }
 
     pub fn start(&mut self) {
+        self.start_with_notice(true);
+    }
+
+    fn start_with_notice(&mut self, notify: bool) {
         if self.server.state().is_active() {
             return;
         }
-        // Something already listens on the configured port: show it as an
-        // external instance rather than spawning a second server.
+        // An occupied port is never assumed to be dsh: fingerprint it first.
         if server::port_open(self.settings.dsh.port) {
-            self.server.mark_external(self.settings.dsh.port);
-            self.refresh_icon(true);
-            return;
+            match discover::inspect(&self.settings, self.settings.dsh.port) {
+                Endpoint::Free => {}
+                Endpoint::Dsh(instance) => {
+                    self.port_blocked = false;
+                    self.external_pid = Some(instance.pid);
+                    self.server.mark_external(&instance);
+                    self.refresh_icon(true);
+                    return;
+                }
+                Endpoint::Other(other) => {
+                    self.report_conflict(&other, notify);
+                    return;
+                }
+            }
         }
         match Server::start(&self.settings) {
             Ok(server) => {
+                self.port_blocked = false;
+                self.external_pid = None;
                 self.server = server;
                 self.refresh_icon(true);
             }
-            Err(error) => win::fatal(&error),
+            Err(error) => {
+                self.port_blocked = false;
+                win::fatal(&error);
+            }
+        }
+    }
+
+    /// Poll discovery only when no child is owned. A conflict is remembered
+    /// until the port frees up, so a hostile listener cannot stall the UI with
+    /// repeated HTTP probes.
+    fn maybe_discover(&mut self) {
+        if self.server.state().is_owned() {
+            return;
+        }
+        if self.last_discovery.elapsed() < DISCOVERY_INTERVAL {
+            return;
+        }
+        self.last_discovery = Instant::now();
+        let port = self.settings.dsh.port;
+        let state = self.server.state();
+
+        if !server::port_open(port) {
+            let was_blocked = self.port_blocked;
+            self.port_blocked = false;
+            self.external_pid = None;
+            if state == ServerState::External || (state == ServerState::Failed && was_blocked) {
+                self.server.mark_stopped();
+                self.refresh_icon(true);
+            }
+            return;
+        }
+
+        match state {
+            ServerState::Stopped => self.discover_external(false),
+            ServerState::External if discover::listener_pid(port) != self.external_pid => {
+                self.discover_external(false);
+            }
+            _ => {}
+        }
+    }
+
+    fn discover_external(&mut self, notify: bool) {
+        if self.server.state().is_owned() {
+            return;
+        }
+        let port = self.settings.dsh.port;
+        if !server::port_open(port) {
+            let was_blocked = self.port_blocked;
+            self.port_blocked = false;
+            self.external_pid = None;
+            if self.server.state() == ServerState::External
+                || (self.server.state() == ServerState::Failed && was_blocked)
+            {
+                self.server.mark_stopped();
+                self.refresh_icon(true);
+            }
+            return;
+        }
+
+        match discover::inspect(&self.settings, port) {
+            Endpoint::Free => {
+                let was_blocked = self.port_blocked;
+                self.port_blocked = false;
+                self.external_pid = None;
+                if self.server.state() == ServerState::External
+                    || (self.server.state() == ServerState::Failed && was_blocked)
+                {
+                    self.server.mark_stopped();
+                    self.refresh_icon(true);
+                }
+            }
+            Endpoint::Dsh(instance) => {
+                self.port_blocked = false;
+                self.external_pid = Some(instance.pid);
+                if self.server.state() != ServerState::External
+                    || self.server.port() != instance.port
+                {
+                    self.server.mark_external(&instance);
+                    self.refresh_icon(true);
+                }
+            }
+            Endpoint::Other(other) => {
+                if !self.port_blocked || self.server.state() != ServerState::Failed {
+                    self.report_conflict(&other, notify);
+                }
+            }
+        }
+    }
+
+    fn report_conflict(&mut self, other: &OtherInstance, notify: bool) {
+        let strings = i18n::t(self.lang);
+        let name = other
+            .name
+            .as_deref()
+            .unwrap_or(strings.conflict_unknown_process);
+        let reason = match other.reason {
+            OtherReason::CommandLine => strings.conflict_command_line,
+            OtherReason::Fingerprint => strings.conflict_fingerprint,
+            OtherReason::AccessDenied => strings.conflict_access,
+        };
+        let message = i18n::port_conflict(self.lang, other.port, other.pid, name, reason);
+        self.port_blocked = true;
+        self.external_pid = None;
+        self.server.mark_failed(message.clone());
+        self.refresh_icon(true);
+        if notify {
+            win::warning(&message);
         }
     }
 
     pub fn stop(&mut self) {
         if self.server.state().is_owned() {
             self.server.stop();
+            self.port_blocked = false;
+            self.external_pid = None;
             self.refresh_icon(true);
         }
     }
@@ -299,9 +438,19 @@ impl App {
             if minutes > 0 {
                 text.push_str(&format!(" · {minutes}m"));
             }
-            if !self.server.has_token() {
+        }
+        if matches!(
+            self.server.state(),
+            ServerState::Running | ServerState::External
+        ) && !self.server.has_token()
+        {
+            text.push_str(" · ");
+            text.push_str(i18n::t(self.lang).no_token);
+        }
+        if self.server.state() == ServerState::Failed {
+            if let Some(error) = self.server.last_error() {
                 text.push_str(" · ");
-                text.push_str(i18n::t(self.lang).no_token);
+                text.push_str(error);
             }
         }
         text

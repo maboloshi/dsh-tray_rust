@@ -190,10 +190,11 @@ impl Server {
                 Err(_) => {}
             }
         } else {
-            next = if port_open(self.port) {
-                ServerState::External
-            } else {
-                ServerState::Stopped
+            // External discovery lives in `discover` and is driven by `App`, so
+            // a port that merely accepts TCP is never labelled as dsh here.
+            next = match self.state {
+                ServerState::External if !port_open(self.port) => ServerState::Stopped,
+                other => other,
             };
         }
         self.state = next;
@@ -238,10 +239,32 @@ impl Server {
         self.state = ServerState::Stopped;
     }
 
-    pub fn mark_external(&mut self, port: u16) {
-        self.port = port;
+    pub fn mark_external(&mut self, instance: &crate::dsh::discover::DshInstance) {
+        self.port = instance.port;
         self.state = ServerState::External;
         self.started_at = None;
+        self.last_error = None;
+        if let Ok(mut token) = self.token.lock() {
+            *token = None;
+        }
+    }
+
+    /// Record a start-time failure (for example, the port belongs to another
+    /// program) without pretending the tray owns a child.
+    pub fn mark_failed(&mut self, reason: String) {
+        self.state = ServerState::Failed;
+        self.started_at = None;
+        self.last_error = Some(reason);
+    }
+
+    /// Return to Stopped after an external instance or port conflict disappears.
+    pub fn mark_stopped(&mut self) {
+        self.state = ServerState::Stopped;
+        self.started_at = None;
+        self.last_error = None;
+        if let Ok(mut token) = self.token.lock() {
+            *token = None;
+        }
     }
 
     fn cleanup_job(&mut self) {

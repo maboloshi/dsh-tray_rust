@@ -215,6 +215,18 @@ pub fn fatal(message: &str) {
     }
 }
 
+pub fn warning(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide(message).as_ptr(),
+            wide("DSH Tray").as_ptr(),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+
 pub fn about(hwnd: HWND, message: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
     unsafe {

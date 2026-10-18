@@ -30,6 +30,11 @@ pub struct T {
     pub state_failed: &'static str,
     pub no_token: &'static str,
     pub unknown: &'static str,
+    pub external_open_hint: &'static str,
+    pub conflict_command_line: &'static str,
+    pub conflict_fingerprint: &'static str,
+    pub conflict_access: &'static str,
+    pub conflict_unknown_process: &'static str,
     pub about_text: &'static str,
 }
 
@@ -57,6 +62,11 @@ static ZH: T = T {
     state_failed: "启动失败",
     no_token: "无登录令牌",
     unknown: "-",
+    external_open_hint: "这个端口上是外部 dsh 实例，托盘没有它的登录令牌；将打开裸地址，浏览器里仍有有效 cookie 时可直接进入。",
+    conflict_command_line: "命令行不是配置的 dsh profile",
+    conflict_fingerprint: "HTTP 指纹不是 dsh 的 401 鉴权响应",
+    conflict_access: "无法读取该进程的命令行",
+    conflict_unknown_process: "未知进程",
     about_text: "DSH 托盘\n\n一个原生 Windows 托盘，用于托管 dsh 的 Web 服务。",
 };
 
@@ -84,6 +94,11 @@ static EN: T = T {
     state_failed: "Failed",
     no_token: "no login token",
     unknown: "-",
+    external_open_hint: "This port is an external dsh instance and the tray has no login token. The plain URL will open; it works only while the browser still has a valid cookie.",
+    conflict_command_line: "its command line is not the configured dsh profile",
+    conflict_fingerprint: "its HTTP response is not dsh's 401 authentication challenge",
+    conflict_access: "its command line could not be read",
+    conflict_unknown_process: "unknown process",
     about_text: "DSH Tray\n\nA native Windows tray for hosting the dsh web service.",
 };
 
@@ -91,6 +106,16 @@ pub fn t(lang: Lang) -> &'static T {
     match lang {
         Lang::Zh => &ZH,
         Lang::En => &EN,
+    }
+}
+
+/// A localized explanation for a port that belongs to something else.
+pub fn port_conflict(lang: Lang, port: u16, pid: u32, name: &str, reason: &str) -> String {
+    match lang {
+        Lang::Zh => format!("端口 {port} 被其他程序占用：{name}（PID {pid}）。{reason}。"),
+        Lang::En => {
+            format!("Port {port} is used by another program: {name} (PID {pid}). {reason}.")
+        }
     }
 }
 
