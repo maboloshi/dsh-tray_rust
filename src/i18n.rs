@@ -35,6 +35,7 @@ pub struct T {
     pub conflict_fingerprint: &'static str,
     pub conflict_access: &'static str,
     pub conflict_unknown_process: &'static str,
+    pub restart_loop: &'static str,
     pub about_text: &'static str,
 }
 
@@ -67,6 +68,7 @@ static ZH: T = T {
     conflict_fingerprint: "HTTP 指纹不是 dsh 的 401 鉴权响应",
     conflict_access: "无法读取该进程的命令行",
     conflict_unknown_process: "未知进程",
+    restart_loop: "服务连续崩溃，已暂停自动重启",
     about_text: "DSH 托盘\n\n一个原生 Windows 托盘，用于托管 dsh 的 Web 服务。",
 };
 
@@ -99,6 +101,7 @@ static EN: T = T {
     conflict_fingerprint: "its HTTP response is not dsh's 401 authentication challenge",
     conflict_access: "its command line could not be read",
     conflict_unknown_process: "unknown process",
+    restart_loop: "The service crashed repeatedly; automatic restart is paused",
     about_text: "DSH Tray\n\nA native Windows tray for hosting the dsh web service.",
 };
 

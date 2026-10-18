@@ -82,6 +82,16 @@ pub struct ProcessInfo {
 
 /// Classify the process listening on `port`.
 pub fn inspect(settings: &Settings, port: u16) -> Endpoint {
+    let profile = if settings.dsh.profile.trim().is_empty() {
+        "web"
+    } else {
+        settings.dsh.profile.trim()
+    };
+    inspect_profile(profile, port)
+}
+
+/// Classify a listener against an explicit profile name.
+pub fn inspect_profile(profile: &str, port: u16) -> Endpoint {
     let Some(pid) = listener_pid(port) else {
         return Endpoint::Free;
     };
@@ -96,12 +106,6 @@ pub fn inspect(settings: &Settings, port: u16) -> Endpoint {
                 reason: OtherReason::AccessDenied,
             });
         }
-    };
-
-    let profile = if settings.dsh.profile.trim().is_empty() {
-        "web"
-    } else {
-        settings.dsh.profile.trim()
     };
 
     let Some(command_line) = info.command_line.as_deref() else {

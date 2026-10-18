@@ -38,6 +38,8 @@ pub struct App {
     last_discovery: Instant,
     port_blocked: bool,
     external_pid: Option<u32>,
+    rapid_restarts: u32,
+    rapid_restart_since: Option<Instant>,
 }
 
 /// Mutex name scoped to "this DSH home + this profile".
@@ -85,6 +87,8 @@ impl App {
             last_discovery: Instant::now(),
             port_blocked: false,
             external_pid: None,
+            rapid_restarts: 0,
+            rapid_restart_since: None,
         }
     }
 
@@ -122,6 +126,13 @@ impl App {
             self.pending_open = false;
             self.open_now();
         }
+        if self.server.take_restart_request() {
+            self.restart_after_crash();
+        }
+        if self.server.state() == ServerState::Running && self.server.uptime_secs() >= 60 {
+            self.rapid_restarts = 0;
+            self.rapid_restart_since = None;
+        }
         self.maybe_discover();
     }
 
@@ -148,6 +159,8 @@ impl App {
         if self.server.state().is_active() {
             return;
         }
+        self.rapid_restarts = 0;
+        self.rapid_restart_since = None;
         // An occupied port is never assumed to be dsh: fingerprint it first.
         if server::port_open(self.settings.dsh.port) {
             match discover::inspect(&self.settings, self.settings.dsh.port) {
@@ -176,6 +189,48 @@ impl App {
             Err(error) => {
                 self.port_blocked = false;
                 win::fatal(&error);
+            }
+        }
+    }
+
+    fn restart_after_crash(&mut self) {
+        let now = Instant::now();
+        if self
+            .rapid_restart_since
+            .is_none_or(|since| now.duration_since(since) > Duration::from_secs(60))
+        {
+            self.rapid_restart_since = Some(now);
+            self.rapid_restarts = 0;
+        }
+        self.rapid_restarts = self.rapid_restarts.saturating_add(1);
+        if self.rapid_restarts > 3 {
+            self.server
+                .mark_failed(i18n::t(self.lang).restart_loop.to_string());
+            self.refresh_icon(true);
+            return;
+        }
+
+        let preferred = self.server.port();
+        if server::port_open(preferred) {
+            let replaced = discover::inspect_profile(self.server.profile(), preferred);
+            if let Endpoint::Dsh(instance) = replaced {
+                let cached = token::load_for(&instance);
+                self.server.mark_external(&instance, cached);
+                self.refresh_icon(true);
+                return;
+            }
+        }
+
+        match Server::start_at(&self.settings, preferred) {
+            Ok(server) => {
+                self.port_blocked = false;
+                self.external_pid = None;
+                self.server = server;
+                self.refresh_icon(true);
+            }
+            Err(error) => {
+                self.server.mark_failed(error);
+                self.refresh_icon(true);
             }
         }
     }
@@ -297,8 +352,10 @@ impl App {
         if !self.server.state().is_owned() {
             return;
         }
+        self.rapid_restarts = 0;
+        self.rapid_restart_since = None;
         self.server.stop();
-        self.start();
+        self.start_with_notice(true);
     }
 
     pub fn dispatch(&mut self, action: Action) {
