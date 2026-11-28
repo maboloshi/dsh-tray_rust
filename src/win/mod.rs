@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, HICON, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage, WM_APP, WM_CONTEXTMENU,
-    WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_POPUP,
+    WM_DESTROY, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_POPUP,
 };
 
 use crate::app::App;
@@ -297,16 +297,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayAction {
+    Open,
+    Menu,
+    Ignore,
+}
+
+/// Only version-4 semantic notifications are acted on. Explorer also forwards
+/// the legacy mouse message (`WM_LBUTTONUP` / `WM_RBUTTONUP`) for the same
+/// physical interaction, so handling both would run the action twice (two
+/// browser tabs, two popup menus).
+fn tray_action(event: u32) -> TrayAction {
+    match event {
+        NIN_SELECT | NIN_KEYSELECT => TrayAction::Open,
+        WM_CONTEXTMENU => TrayAction::Menu,
+        _ => TrayAction::Ignore,
+    }
+}
+
 fn on_tray_event(app: *mut App, wparam: WPARAM, lparam: LPARAM) {
     unsafe {
-        // NOTIFYICON_VERSION_4: the low word of lparam is the event, wparam packs x/y.
+        // NOTIFYICON_VERSION_4: the low word of lparam is the event and wparam
+        // packs x/y.
         let event = (lparam & 0xffff) as u32;
-        if matches!(event, WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT) {
-            (*app).open_ui();
-            return;
-        }
-        if !matches!(event, WM_RBUTTONUP | WM_CONTEXTMENU) {
-            return;
+        match tray_action(event) {
+            TrayAction::Open => {
+                (*app).open_ui();
+                return;
+            }
+            TrayAction::Menu => {}
+            TrayAction::Ignore => return,
         }
         let x = (wparam & 0xffff) as i16 as i32;
         let y = ((wparam >> 16) & 0xffff) as i16 as i32;
@@ -328,4 +349,22 @@ fn taskbar_created() -> u32 {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_RBUTTONUP};
+
+    use super::*;
+
+    #[test]
+    fn only_version_4_notifications_are_acted_on() {
+        assert_eq!(tray_action(NIN_SELECT), TrayAction::Open);
+        assert_eq!(tray_action(NIN_KEYSELECT), TrayAction::Open);
+        assert_eq!(tray_action(WM_CONTEXTMENU), TrayAction::Menu);
+        // Explorer forwards these for the same gesture; acting on them too is
+        // what opened two browser tabs.
+        assert_eq!(tray_action(WM_LBUTTONUP), TrayAction::Ignore);
+        assert_eq!(tray_action(WM_RBUTTONUP), TrayAction::Ignore);
+    }
 }
