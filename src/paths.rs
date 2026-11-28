@@ -24,10 +24,6 @@ pub fn local_dir() -> PathBuf {
         .join("dsh-tray")
 }
 
-pub fn log_dir() -> PathBuf {
-    local_dir().join("logs")
-}
-
 pub fn user_home() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -61,6 +57,40 @@ pub fn config_path() -> PathBuf {
         return portable;
     }
     appdata_dir().join("tray.yml")
+}
+
+/// Everything one tray instance owns on disk.
+///
+/// `instance_key` is the same key that names the single-instance mutex and the
+/// control pipe, so isolated DSH homes/profiles never share a token cache or a
+/// log file.
+#[derive(Clone, Debug)]
+pub struct InstancePaths {
+    dir: PathBuf,
+}
+
+impl InstancePaths {
+    pub fn new(key: u64) -> Self {
+        Self {
+            dir: local_dir().join(format!("{key:016x}")),
+        }
+    }
+
+    pub fn log_dir(&self) -> PathBuf {
+        self.dir.join("logs")
+    }
+
+    pub fn server_log(&self) -> PathBuf {
+        self.log_dir().join("server.log")
+    }
+
+    pub fn update_log(&self) -> PathBuf {
+        self.log_dir().join("update.log")
+    }
+
+    pub fn session(&self) -> PathBuf {
+        self.dir.join("session.bin")
+    }
 }
 
 /// Expand `%NAME%` against the process environment, cmd-style. Unknown names are
@@ -103,5 +133,22 @@ mod tests {
             "%DEFINITELY_NOT_SET_1234%"
         );
         assert_eq!(expand("a%%b"), "a%%b");
+    }
+
+    #[test]
+    fn instance_state_never_lands_in_the_shared_app_dir() {
+        let first = InstancePaths::new(1);
+        let second = InstancePaths::new(2);
+        assert_ne!(first.session(), second.session());
+        assert_ne!(first.server_log(), second.server_log());
+        assert!(
+            first
+                .session()
+                .starts_with(first.log_dir().parent().unwrap())
+        );
+        assert_eq!(
+            first.log_dir(),
+            first.session().parent().unwrap().join("logs")
+        );
     }
 }

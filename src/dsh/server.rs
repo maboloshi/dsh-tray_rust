@@ -26,7 +26,8 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::dsh::target;
 use crate::dsh::token;
-use crate::paths;
+use crate::i18n::{self, Lang};
+use crate::paths::InstancePaths;
 use crate::settings::{RestartPolicy, Settings};
 use crate::state::ServerState;
 
@@ -55,6 +56,68 @@ impl AdoptedProcess {
     }
 }
 
+/// One rotating log sink shared by the stdout and stderr readers.
+struct LogSink {
+    path: PathBuf,
+    file: Option<File>,
+    max_bytes: u64,
+    keep: u32,
+    written: u64,
+}
+
+impl LogSink {
+    fn open(path: PathBuf, max_bytes: u64, keep: u32) -> Option<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok()?;
+        }
+        if std::fs::metadata(&path)
+            .map(|meta| meta.len() >= max_bytes)
+            .unwrap_or(false)
+        {
+            rotate(&path, keep);
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok()?;
+        let written = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        Some(Self {
+            path,
+            file: Some(file),
+            max_bytes,
+            keep,
+            written,
+        })
+    }
+
+    fn write_line(&mut self, line: &str) {
+        if self.file.is_none() {
+            return;
+        }
+        let needed = line.len() as u64 + 1;
+        if self.written > 0 && self.written.saturating_add(needed) > self.max_bytes {
+            self.rotate();
+        }
+        if let Some(file) = self.file.as_mut() {
+            if writeln!(file, "{line}").is_ok() {
+                self.written = self.written.saturating_add(needed);
+            }
+        }
+    }
+
+    fn rotate(&mut self) {
+        self.file = None;
+        rotate(&self.path, self.keep);
+        self.file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .ok();
+        self.written = 0;
+    }
+}
+
 pub struct Server {
     child: Option<Child>,
     adopted: Option<AdoptedProcess>,
@@ -66,6 +129,8 @@ pub struct Server {
     version: Option<String>,
     token: Arc<Mutex<Option<String>>>,
     lines: Arc<Mutex<VecDeque<String>>>,
+    paths: InstancePaths,
+    lang: Lang,
     log_path: PathBuf,
     started_at: Option<Instant>,
     deadline: Option<Instant>,
@@ -83,7 +148,7 @@ pub struct Server {
 
 impl Server {
     /// The state before anything has been started.
-    pub fn stopped(settings: &Settings) -> Self {
+    pub fn stopped(settings: &Settings, paths: InstancePaths, lang: Lang) -> Self {
         Self {
             child: None,
             adopted: None,
@@ -91,11 +156,13 @@ impl Server {
             pid: None,
             created: None,
             port: settings.dsh.port,
-            profile: settings.dsh.profile.clone(),
+            profile: target::profile(settings),
             version: None,
             token: Arc::new(Mutex::new(None)),
             lines: Arc::new(Mutex::new(VecDeque::new())),
-            log_path: paths::log_dir().join("server.log"),
+            log_path: paths.server_log(),
+            paths,
+            lang,
             started_at: None,
             deadline: None,
             state: ServerState::Stopped,
@@ -112,19 +179,31 @@ impl Server {
     }
 
     /// Spawn `node <bin.js> --profile <profile> --no-open --port <port>`.
-    pub fn start(settings: &Settings) -> Result<Self, String> {
-        Self::start_at(settings, settings.dsh.port)
+    pub fn start(settings: &Settings, paths: InstancePaths, lang: Lang) -> Result<Self, String> {
+        Self::start_at(settings, settings.dsh.port, paths, lang)
     }
 
     /// Start at a preferred port, falling forward when it is already taken.
-    pub fn start_at(settings: &Settings, preferred_port: u16) -> Result<Self, String> {
-        let target = target::resolve(settings)?;
-        let port = pick_port(preferred_port)?;
-        let log_path = paths::log_dir().join("server.log");
-        let log = open_log(&log_path, settings.logs.max_bytes, settings.logs.keep)
-            .ok()
-            .map(|file| Arc::new(Mutex::new(file)));
-        let job = create_job()?;
+    pub fn start_at(
+        settings: &Settings,
+        preferred_port: u16,
+        paths: InstancePaths,
+        lang: Lang,
+    ) -> Result<Self, String> {
+        let target = target::resolve(settings, lang)?;
+        let port = pick_port(preferred_port).ok_or_else(|| {
+            i18n::t(lang)
+                .err_no_free_port
+                .replace("{port}", &preferred_port.to_string())
+        })?;
+        let log_path = paths.server_log();
+        let log = LogSink::open(
+            log_path.clone(),
+            settings.logs.max_bytes,
+            settings.logs.keep,
+        )
+        .map(|sink| Arc::new(Mutex::new(sink)));
+        let job = create_job(lang)?;
 
         let mut command = Command::new(&target.node);
         command
@@ -149,15 +228,15 @@ impl Server {
             Ok(child) => child,
             Err(error) => {
                 unsafe { CloseHandle(job) };
-                return Err(format!(
-                    "无法启动 {}：{error}\n\n请检查 tray.yml 的 dsh.node / dsh.command",
-                    target.node
-                ));
+                return Err(i18n::t(lang)
+                    .err_spawn_failed
+                    .replace("{node}", &target.node)
+                    .replace("{error}", &error.to_string()));
             }
         };
         let pid = child.id();
         let created = crate::dsh::discover::process_created(pid);
-        token::clear();
+        token::clear(&paths.session());
 
         // Nested jobs are supported on Windows 8+, but a process may already be in
         // a job that forbids nesting; failing here only costs the kill-on-close
@@ -179,15 +258,14 @@ impl Server {
             spawn_reader(stderr, log.clone(), None, lines.clone());
         }
 
-        if let Some(file) = &log {
-            if let Ok(mut file) = file.lock() {
-                let _ = writeln!(
-                    file,
+        if let Some(sink) = &log {
+            if let Ok(mut sink) = sink.lock() {
+                sink.write_line(&format!(
                     "=== dsh {} started: pid {} port {} ===",
                     target.profile,
                     child.id(),
                     port
-                );
+                ));
             }
         }
 
@@ -202,6 +280,8 @@ impl Server {
             version: target.version,
             token,
             lines,
+            paths,
+            lang,
             log_path,
             started_at: Some(Instant::now()),
             deadline: Some(Instant::now() + Duration::from_millis(settings.dsh.start_timeout_ms)),
@@ -268,7 +348,7 @@ impl Server {
             {
                 self.stop();
                 self.state = ServerState::Failed;
-                self.last_error = Some("启动超时：端口没有就绪".to_string());
+                self.last_error = Some(i18n::t(self.lang).err_start_timeout.to_string());
                 return;
             } else {
                 return;
@@ -284,7 +364,8 @@ impl Server {
         } else {
             self.port_lost_ticks = self.port_lost_ticks.saturating_add(1);
             if self.port_lost_ticks >= PORT_LOST_GRACE_TICKS {
-                self.force_restart("端口已消失");
+                let reason = i18n::t(self.lang).err_port_lost.to_string();
+                self.force_restart(&reason);
             }
         }
     }
@@ -296,7 +377,7 @@ impl Server {
         self.started_at = None;
         self.port_lost_ticks = 0;
         self.cache_attempted = false;
-        token::clear();
+        token::clear(&self.paths.session());
         if let Ok(mut token) = self.token.lock() {
             *token = None;
         }
@@ -309,9 +390,14 @@ impl Server {
             return;
         }
 
+        let strings = i18n::t(self.lang);
         let reason = match code {
-            Some(code) => format!("服务已退出（退出码 {code}）"),
-            None => "服务已退出".to_string(),
+            Some(code) => format!(
+                "{}{}",
+                strings.err_exited,
+                strings.err_exit_code.replace("{code}", &code.to_string())
+            ),
+            None => strings.err_exited.to_string(),
         };
         match self.restart_policy {
             RestartPolicy::Never => {
@@ -325,10 +411,9 @@ impl Server {
                 }
             }
             RestartPolicy::OnCrash | RestartPolicy::Always => {
-                // A self-restarting dsh may already have spawned its
-                // replacement into this job. Preserve it for adoption instead
-                // of terminating the whole tree.
-                self.release_job();
+                // Keep the job open during the restart window: a self-restarting
+                // dsh may already have spawned its replacement into it, and any
+                // leftover descendants must be killed if no replacement appears.
                 self.begin_restart(reason, code);
             }
         }
@@ -358,13 +443,14 @@ impl Server {
 
     fn poll_restart(&mut self) {
         if port_open(self.port) {
-            if let crate::dsh::discover::Endpoint::Dsh(instance) =
-                crate::dsh::discover::inspect_profile(&self.profile, self.port)
-            {
+            if let Some(instance) = crate::dsh::discover::match_listener(&self.profile, self.port) {
                 let version = self.version.clone();
                 if self.adopt(&instance, None, version) {
                     return;
                 }
+                // We cannot take it over. Drop the old job (and anything it
+                // still holds) so an "external" label never owns processes.
+                self.cleanup_job();
                 self.mark_external(&instance, None);
                 return;
             }
@@ -375,10 +461,13 @@ impl Server {
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
             self.restart_deadline = None;
+            // The window is over. Kill whatever the old job still holds: if a
+            // replacement had appeared it would have been adopted above.
+            self.cleanup_job();
             if self.restart_after_window {
                 self.state = ServerState::Failed;
                 self.restart_requested = true;
-                self.last_error = Some("重启窗口内没有接替实例".to_string());
+                self.last_error = Some(i18n::t(self.lang).err_restart_window.to_string());
             } else {
                 self.state = ServerState::Stopped;
                 self.restart_requested = false;
@@ -387,15 +476,23 @@ impl Server {
         }
     }
 
-    /// Take over a running dsh: put it in a fresh Job Object so the tray owns
-    /// its lifetime again. Used for the replacement our service spawned and for
-    /// the service a previous tray left running on "exit tray (keep service)".
+    /// Take over the replacement a self-restarting service spawned. The old job
+    /// is kept: the replacement usually already belongs to it, and the job is
+    /// still the only way to reap leftover descendants if no replacement shows.
     pub fn adopt(
         &mut self,
         instance: &crate::dsh::discover::DshInstance,
         token: Option<String>,
         version: Option<String>,
     ) -> bool {
+        if let (Some(expected), Some(actual)) = (
+            instance.created,
+            crate::dsh::discover::process_created(instance.pid),
+        ) {
+            if expected != actual {
+                return false;
+            }
+        }
         unsafe {
             let handle = OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION
@@ -408,14 +505,20 @@ impl Server {
             if handle.is_null() {
                 return false;
             }
-            let mut job = create_job().unwrap_or(std::ptr::null_mut());
-            if !job.is_null() && AssignProcessToJobObject(job, handle) == 0 {
-                CloseHandle(job);
-                job = std::ptr::null_mut();
+            if self.job.is_null() {
+                let job = create_job(self.lang).unwrap_or(std::ptr::null_mut());
+                if !job.is_null() && AssignProcessToJobObject(job, handle) == 0 {
+                    CloseHandle(job);
+                } else {
+                    self.job = job;
+                }
+            } else {
+                // Already-in-job assignment is idempotent on Windows 8+;
+                // failing here still leaves the adopted handle killable by
+                // `stop()` as a fallback.
+                let _ = AssignProcessToJobObject(self.job, handle);
             }
-
             self.adopted = Some(AdoptedProcess { handle });
-            self.job = job;
         }
 
         self.port = instance.port;
@@ -460,7 +563,7 @@ impl Server {
             return;
         };
         self.cache_attempted = true;
-        let _ = token::save(pid, created, self.port, &url);
+        let _ = token::save(&self.paths.session(), pid, created, self.port, &url);
     }
 
     pub fn stop(&mut self) {
@@ -469,21 +572,28 @@ impl Server {
         self.restart_requested = false;
         self.restart_after_window = false;
         if let Some(mut child) = self.child.take() {
-            if self.job.is_null() {
-                let _ = child.kill();
-            } else {
+            if !self.job.is_null() {
                 unsafe { TerminateJobObject(self.job, 1) };
             }
-            let _ = child.wait();
+            // Also ask the direct child to die: if the job assignment failed,
+            // or TerminateJobObject could not run, this is the fallback.
+            let _ = child.kill();
+            if !wait_child(&mut child, Duration::from_secs(5)) {
+                // Leave the handle with the OS; never block the UI thread
+                // forever on a process that refuses to die.
+            }
         }
         if let Some(adopted) = self.adopted.take() {
-            if self.job.is_null() {
-                unsafe { TerminateProcess(adopted.handle, 1) };
-            } else {
+            if !self.job.is_null() {
                 unsafe { TerminateJobObject(self.job, 1) };
+            } else {
+                unsafe { TerminateProcess(adopted.handle, 1) };
             }
             unsafe {
-                WaitForSingleObject(adopted.handle, 5_000);
+                if WaitForSingleObject(adopted.handle, 2_000) == WAIT_TIMEOUT {
+                    TerminateProcess(adopted.handle, 1);
+                    let _ = WaitForSingleObject(adopted.handle, 2_000);
+                }
                 CloseHandle(adopted.handle);
             }
         }
@@ -491,7 +601,7 @@ impl Server {
         if let Ok(mut token) = self.token.lock() {
             *token = None;
         }
-        token::clear();
+        token::clear(&self.paths.session());
         self.pid = None;
         self.created = None;
         self.cache_attempted = false;
@@ -499,35 +609,6 @@ impl Server {
         self.started_at = None;
         self.state = ServerState::Stopped;
         self.stop_requested = false;
-    }
-
-    /// Leave the child running and drop the job's kill-on-close guarantee.
-    pub fn detach(&mut self) {
-        if !self.job.is_null() {
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-            info.BasicLimitInformation.LimitFlags = 0;
-            unsafe {
-                SetInformationJobObject(
-                    self.job,
-                    JobObjectExtendedLimitInformation,
-                    &info as *const _ as *const c_void,
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                );
-                CloseHandle(self.job);
-            }
-            self.job = std::ptr::null_mut();
-        }
-        if let Some(adopted) = self.adopted.take() {
-            unsafe { CloseHandle(adopted.handle) };
-        }
-        self.child = None;
-        self.pid = None;
-        self.created = None;
-        self.restart_deadline = None;
-        self.restart_requested = false;
-        self.restart_after_window = false;
-        self.port_lost_ticks = 0;
-        self.state = ServerState::Stopped;
     }
 
     pub fn mark_external(
@@ -538,6 +619,7 @@ impl Server {
         self.port = instance.port;
         self.pid = Some(instance.pid);
         self.created = instance.created;
+        self.version = None;
         self.state = ServerState::External;
         self.started_at = None;
         self.last_error = None;
@@ -551,12 +633,18 @@ impl Server {
         }
     }
 
-    /// Record a start-time failure (for example, the port belongs to another
-    /// program) without pretending the tray owns a child.
-    pub fn mark_failed(&mut self, reason: String) {
-        self.state = ServerState::Failed;
+    /// Record a dsh on the port that the tray deliberately does not manage
+    /// (`dsh.allow_external` off). It is healthy, not a failed start.
+    pub fn mark_unmanaged(&mut self, instance: &crate::dsh::discover::DshInstance, reason: String) {
+        self.cleanup_job();
+        self.port = instance.port;
+        self.pid = Some(instance.pid);
+        self.created = instance.created;
+        self.version = None;
+        self.state = ServerState::Unmanaged;
         self.started_at = None;
         self.last_error = Some(reason);
+        self.cache_attempted = true;
         self.restart_deadline = None;
         self.restart_requested = false;
         self.restart_after_window = false;
@@ -564,12 +652,39 @@ impl Server {
         if let Ok(mut token) = self.token.lock() {
             *token = None;
         }
-        token::clear();
+    }
+
+    /// Fill the live token found outside stdout (bridge or DPAPI cache).
+    pub fn set_token(&mut self, url: Option<String>) {
+        if let Some(url) = url {
+            if let Ok(mut slot) = self.token.lock() {
+                *slot = Some(url);
+            }
+        }
+    }
+
+    /// Record a start-time failure (for example, the port belongs to another
+    /// program) without pretending the tray owns a child.
+    pub fn mark_failed(&mut self, reason: String) {
+        self.state = ServerState::Failed;
+        self.version = None;
+        self.started_at = None;
+        self.last_error = Some(reason);
+        self.restart_deadline = None;
+        self.restart_requested = false;
+        self.restart_after_window = false;
+        self.port_lost_ticks = 0;
+        self.cleanup_job();
+        if let Ok(mut token) = self.token.lock() {
+            *token = None;
+        }
+        token::clear(&self.paths.session());
     }
 
     /// Return to Stopped after an external instance or port conflict disappears.
     pub fn mark_stopped(&mut self) {
         self.state = ServerState::Stopped;
+        self.version = None;
         self.started_at = None;
         self.last_error = None;
         self.pid = None;
@@ -579,35 +694,17 @@ impl Server {
         self.restart_requested = false;
         self.restart_after_window = false;
         self.port_lost_ticks = 0;
+        self.cleanup_job();
         if let Ok(mut token) = self.token.lock() {
             *token = None;
         }
-        token::clear();
+        token::clear(&self.paths.session());
     }
 
     fn cleanup_job(&mut self) {
         if !self.job.is_null() {
             unsafe {
                 TerminateJobObject(self.job, 1);
-                CloseHandle(self.job);
-            }
-            self.job = std::ptr::null_mut();
-        }
-    }
-
-    /// Drop the old job's kill-on-close guarantee without killing a possible
-    /// replacement that inherited it during a self-restart.
-    fn release_job(&mut self) {
-        if !self.job.is_null() {
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-            info.BasicLimitInformation.LimitFlags = 0;
-            unsafe {
-                SetInformationJobObject(
-                    self.job,
-                    JobObjectExtendedLimitInformation,
-                    &info as *const _ as *const c_void,
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                );
                 CloseHandle(self.job);
             }
             self.job = std::ptr::null_mut();
@@ -680,9 +777,15 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            // Normally the job close below already killed it; this covers the
+            // "job assignment failed" fallback.
+            let _ = child.kill();
+            let _ = child.try_wait();
+        }
         if let Some(adopted) = self.adopted.take() {
             if self.job.is_null() {
-                token::clear();
+                token::clear(&self.paths.session());
                 unsafe {
                     TerminateProcess(adopted.handle, 1);
                 }
@@ -692,18 +795,18 @@ impl Drop for Server {
         if !self.job.is_null() {
             // Closing a kill-on-close job also ends the service, so its cached
             // token can never be valid again.
-            token::clear();
+            token::clear(&self.paths.session());
             unsafe { CloseHandle(self.job) };
             self.job = std::ptr::null_mut();
         }
     }
 }
 
-fn create_job() -> Result<HANDLE, String> {
+fn create_job(lang: Lang) -> Result<HANDLE, String> {
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if job.is_null() {
-            return Err("无法创建 Job Object".to_string());
+            return Err(i18n::t(lang).err_job_create.to_string());
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -715,7 +818,7 @@ fn create_job() -> Result<HANDLE, String> {
         );
         if ok == 0 {
             CloseHandle(job);
-            return Err("无法设置 Job Object".to_string());
+            return Err(i18n::t(lang).err_job_config.to_string());
         }
         Ok(job)
     }
@@ -723,7 +826,7 @@ fn create_job() -> Result<HANDLE, String> {
 
 fn spawn_reader<R: Read + Send + 'static>(
     reader: R,
-    log: Option<Arc<Mutex<File>>>,
+    log: Option<Arc<Mutex<LogSink>>>,
     token: Option<Arc<Mutex<Option<String>>>>,
     lines: Arc<Mutex<VecDeque<String>>>,
 ) {
@@ -737,9 +840,9 @@ fn spawn_reader<R: Read + Send + 'static>(
                 Ok(_) => {
                     let text = line.trim_end_matches(['\r', '\n']).to_string();
                     let logged = redact_line(&text);
-                    if let Some(file) = &log {
-                        if let Ok(mut file) = file.lock() {
-                            let _ = writeln!(file, "{logged}");
+                    if let Some(sink) = &log {
+                        if let Ok(mut sink) = sink.lock() {
+                            sink.write_line(&logged);
                         }
                     }
                     if let Some(token) = &token {
@@ -763,6 +866,24 @@ fn spawn_reader<R: Read + Send + 'static>(
             }
         }
     });
+}
+
+/// Poll a child for a bounded time. Never let a stuck Terminate call freeze the
+/// UI thread forever.
+fn wait_child(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return true,
+        }
+    }
 }
 
 /// Extract the authenticated URL from `dsh web: <url>`.
@@ -813,16 +934,17 @@ fn next_url_start(value: &str) -> Option<usize> {
 }
 
 /// First port at or after `start` that accepts a loopback bind.
-pub fn pick_port(start: u16) -> Result<u16, String> {
-    for port in start..start.saturating_add(100) {
+pub fn pick_port(start: u16) -> Option<u16> {
+    let end = start.saturating_add(99);
+    for port in start..=end {
         if port == 0 {
             continue;
         }
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return Ok(port);
+            return Some(port);
         }
     }
-    Err(format!("从 {start} 开始找不到空闲端口"))
+    None
 }
 
 pub fn port_open(port: u16) -> bool {
@@ -833,18 +955,6 @@ pub fn port_open(port: u16) -> bool {
         Duration::from_millis(150),
     )
     .is_ok()
-}
-
-fn open_log(path: &Path, max_bytes: u64, keep: u32) -> std::io::Result<File> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if let Ok(metadata) = std::fs::metadata(path) {
-        if metadata.len() >= max_bytes {
-            rotate(path, keep);
-        }
-    }
-    OpenOptions::new().create(true).append(true).open(path)
 }
 
 fn rotate(path: &Path, keep: u32) {
@@ -867,6 +977,15 @@ fn sibling(path: &Path, index: u32) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paths::InstancePaths;
+
+    fn test_server() -> Server {
+        Server::stopped(
+            &Settings::default(),
+            InstancePaths::new(9),
+            crate::i18n::Lang::Zh,
+        )
+    }
 
     #[test]
     fn parses_only_the_authenticated_line() {
@@ -901,7 +1020,7 @@ mod tests {
 
     #[test]
     fn a_clean_exit_waits_for_a_replacement_without_respawning() {
-        let mut server = Server::stopped(&Settings::default());
+        let mut server = test_server();
         server.restart_policy = RestartPolicy::OnCrash;
         server.begin_restart("clean".to_string(), Some(0));
         assert_eq!(server.state, ServerState::Restarting);
@@ -926,5 +1045,21 @@ mod tests {
         let picked = pick_port(busy).expect("a free port");
         assert_ne!(picked, busy);
         assert!(picked > busy);
+    }
+
+    #[test]
+    fn the_log_rotates_while_the_service_is_running() {
+        let dir = std::env::temp_dir().join("dsh-tray-log-sink-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("server.log");
+        let mut sink = LogSink::open(path.clone(), 32, 3).expect("log sink");
+        for _ in 0..8 {
+            sink.write_line("0123456789");
+        }
+        assert!(path.exists(), "active log must be recreated");
+        assert!(sibling(&path, 1).exists(), "rotated log must exist");
+        drop(sink);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

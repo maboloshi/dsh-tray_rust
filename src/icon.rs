@@ -19,6 +19,7 @@ pub enum IconState {
     Starting,
     Running,
     External,
+    Unmanaged,
     Restarting,
     Failed,
 }
@@ -61,7 +62,7 @@ fn color(state: IconState) -> Rgb {
         IconState::Stopped => GRAY,
         IconState::Starting | IconState::Restarting => AMBER,
         IconState::Running => GREEN,
-        IconState::External => BLUE,
+        IconState::External | IconState::Unmanaged => BLUE,
         IconState::Failed => RED,
     }
 }
@@ -146,7 +147,7 @@ fn coverage(
                 * if d < len { 1.0 } else { 0.0 };
             ring.max(cross)
         }
-        IconState::External => ring.max(band(d, dot_r, dot_w)),
+        IconState::External | IconState::Unmanaged => ring.max(band(d, dot_r, dot_w)),
         IconState::Running if !has_token => ring.max(band(d, dot_r, dot_w)),
         IconState::Running | IconState::Starting | IconState::Restarting => {
             ring.max(disc(d, dot_r))
@@ -226,6 +227,7 @@ mod tests {
             IconState::Starting,
             IconState::Running,
             IconState::External,
+            IconState::Unmanaged,
             IconState::Restarting,
             IconState::Failed,
         ] {

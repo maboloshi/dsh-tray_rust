@@ -72,10 +72,18 @@ impl Menu {
             Action::Restart,
             state.is_owned(),
         );
-        if state == crate::state::ServerState::External {
+        if matches!(
+            state,
+            crate::state::ServerState::External | crate::state::ServerState::Unmanaged
+        ) {
             // The three items above are intentionally disabled; say why so the
             // menu does not look broken.
-            menu.disabled(strings.external_readonly);
+            let text = if state == crate::state::ServerState::Unmanaged {
+                strings.unmanaged_readonly
+            } else {
+                strings.external_readonly
+            };
+            menu.disabled(text);
         }
         menu.separator();
 
@@ -140,14 +148,14 @@ impl Menu {
         menu.item(more, strings.about, Action::About, true);
 
         let exit = menu.submenu(strings.exit_menu);
-        menu.item(exit, strings.exit_keep, Action::QuitKeep, true);
+        menu.item(exit, strings.exit_keep, Action::QuitKeep, state.is_active());
         // The tray never terminates a service it does not own (D9); offering
         // "exit and stop" there would be a lie.
         menu.item(
             exit,
             strings.exit_stop,
             Action::QuitStop,
-            can_stop_on_exit(state, app.has_unmanaged_external()),
+            can_stop_on_exit(state),
         );
 
         Some(menu)
@@ -257,11 +265,14 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// "Exit and stop service" is honest only when the tray owns nothing running,
-/// or owns exactly the service it would stop. An adopted instance and an
-/// unmanaged dsh both outlive the tray.
-fn can_stop_on_exit(state: crate::state::ServerState, unmanaged_external: bool) -> bool {
-    state != crate::state::ServerState::External && !unmanaged_external
+/// "Exit and stop service" is honest only when the tray owns the running
+/// service or owns nothing at all. External and unmanaged instances outlive the
+/// tray.
+fn can_stop_on_exit(state: crate::state::ServerState) -> bool {
+    !matches!(
+        state,
+        crate::state::ServerState::External | crate::state::ServerState::Unmanaged
+    )
 }
 
 /// Menu width budget for one explanation row, in columns of the menu font.
@@ -304,12 +315,11 @@ mod tests {
 
     #[test]
     fn exit_and_stop_is_offered_only_for_a_service_the_tray_can_stop() {
-        assert!(can_stop_on_exit(ServerState::Running, false));
-        assert!(can_stop_on_exit(ServerState::Failed, false));
-        assert!(can_stop_on_exit(ServerState::Stopped, false));
-        assert!(!can_stop_on_exit(ServerState::External, false));
-        assert!(!can_stop_on_exit(ServerState::Failed, true));
-        assert!(!can_stop_on_exit(ServerState::Stopped, true));
+        assert!(can_stop_on_exit(ServerState::Running));
+        assert!(can_stop_on_exit(ServerState::Failed));
+        assert!(can_stop_on_exit(ServerState::Stopped));
+        assert!(!can_stop_on_exit(ServerState::External));
+        assert!(!can_stop_on_exit(ServerState::Unmanaged));
     }
 
     #[test]

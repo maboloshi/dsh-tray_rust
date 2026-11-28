@@ -1,7 +1,5 @@
 //! The tray application: state, menu actions and icon refreshes.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,13 +12,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::control::{self, Command as ControlCommand};
 use crate::dsh::bridge;
 use crate::dsh::discover::{self, Endpoint, OtherInstance, OtherReason};
-use crate::dsh::left_running;
 use crate::dsh::server::{self, Server};
+use crate::dsh::target;
 use crate::dsh::token;
 use crate::dsh::{update, versions};
 use crate::i18n::{self, Lang};
 use crate::icon::{self, IconState};
-use crate::paths;
+use crate::paths::InstancePaths;
 use crate::settings::{Settings, UpdateChannel};
 use crate::state::ServerState;
 use crate::win;
@@ -28,8 +26,11 @@ use crate::win::menu::{self, Action};
 
 const TIMER_ID: usize = 1;
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(3);
-/// How often to retry the bridge while an adopted instance has no token.
-const BRIDGE_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+/// How often to retry the bridge/DPAPI token for a running instance without one.
+const TOKEN_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+/// Retry a failed fingerprint after this long; the first probe may have raced a
+/// still-starting service.
+const CONFLICT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 enum UpdateEvent {
     Checked(Result<update::CachedTags, String>),
@@ -39,27 +40,40 @@ enum UpdateEvent {
     },
 }
 
+struct TokenLookup {
+    pid: u32,
+    url: Option<String>,
+}
+
 pub struct App {
     pub hwnd: HWND,
     pub settings: Settings,
     pub lang: Lang,
     pub config_path: PathBuf,
     pub warnings: Vec<String>,
-    /// Full explanation of the current port conflict; the status line only
-    /// carries its one-line summary.
+    pub paths: InstancePaths,
+    /// Full explanation of the current port conflict or unmanaged instance;
+    /// the status line only carries its one-line summary.
     failure_hint: Option<String>,
-    /// A dsh on the port that the tray leaves unmanaged (external adoption is
-    /// off). Nothing the tray owns is running, so it cannot stop it on exit.
-    unmanaged_external: bool,
+    /// The port is held by a non-dsh program (not merely an unmanaged dsh).
+    port_blocked: bool,
+    conflict_pid: Option<u32>,
+    conflict_retry_at: Option<Instant>,
+    hidden: bool,
+    icon_registered: bool,
     pub server: Server,
     pub icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
     icon_state: Option<(IconState, bool)>,
     pub autostart: bool,
     pending_open: bool,
+    pending_open_at: Option<Instant>,
     last_discovery: Instant,
-    port_blocked: bool,
-    external_pid: Option<u32>,
-    bridge_retry: Option<Instant>,
+    last_tooltip_refresh: Instant,
+    discovery_running: bool,
+    discovery_result: Arc<Mutex<Option<Endpoint>>>,
+    token_retry: Option<Instant>,
+    token_lookup_running: bool,
+    token_result: Arc<Mutex<Option<TokenLookup>>>,
     rapid_restarts: u32,
     rapid_restart_since: Option<Instant>,
     pub dshvm: Option<versions::Dshvm>,
@@ -72,16 +86,23 @@ pub struct App {
     control: Option<control::ControlServer>,
 }
 
-/// Stable hash of the DSH home + profile, shared by the mutex and pipe name.
+/// Stable hash of the effective DSH home + profile, shared by the mutex and
+/// pipe name. Uses a fixed algorithm: the standard library's `DefaultHasher` is
+/// explicitly not stable across releases, and these names outlive a reboot.
 pub fn instance_key(settings: &Settings) -> u64 {
-    let home = match settings.dsh.home.trim() {
-        "" => paths::dsh_home().display().to_string(),
-        home => paths::expand(home),
-    };
-    let mut hasher = DefaultHasher::new();
-    home.hash(&mut hasher);
-    settings.dsh.profile.hash(&mut hasher);
-    hasher.finish()
+    let home = target::home_or_default(settings)
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let profile = target::profile(settings);
+    let mut bytes = home.into_bytes();
+    bytes.push(0);
+    bytes.extend_from_slice(profile.as_bytes());
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// Mutex name scoped to "this DSH home + this profile".
@@ -101,9 +122,10 @@ pub fn run(
     warnings: Vec<String>,
     lang: Lang,
 ) -> Result<(), String> {
-    let mut app = Box::new(App::new(settings, config_path, warnings, lang));
+    let paths = InstancePaths::new(instance_key(&settings));
+    let mut app = Box::new(App::new(settings, config_path, warnings, lang, paths));
     let pointer = app.as_mut() as *mut App;
-    let hwnd = win::create_message_window(pointer)?;
+    let hwnd = win::create_message_window(pointer, lang)?;
     app.hwnd = hwnd;
     app.init()?;
     win::run_message_loop();
@@ -112,8 +134,14 @@ pub fn run(
 }
 
 impl App {
-    fn new(settings: Settings, config_path: PathBuf, warnings: Vec<String>, lang: Lang) -> Self {
-        let server = Server::stopped(&settings);
+    fn new(
+        settings: Settings,
+        config_path: PathBuf,
+        warnings: Vec<String>,
+        lang: Lang,
+        paths: InstancePaths,
+    ) -> Self {
+        let server = Server::stopped(&settings, paths.clone(), lang);
         let dshvm = versions::Dshvm::discover(&settings);
         let installed = versions::read_installed();
         let update_tags = if settings.update.channel == UpdateChannel::Pinned {
@@ -132,17 +160,26 @@ impl App {
             lang,
             config_path,
             warnings,
+            paths,
             failure_hint: None,
-            unmanaged_external: false,
+            port_blocked: false,
+            conflict_pid: None,
+            conflict_retry_at: None,
+            hidden: false,
+            icon_registered: false,
             server,
             icon: std::ptr::null_mut(),
             icon_state: None,
             autostart: false,
             pending_open: false,
+            pending_open_at: None,
             last_discovery: Instant::now(),
-            port_blocked: false,
-            external_pid: None,
-            bridge_retry: None,
+            last_tooltip_refresh: Instant::now(),
+            discovery_running: false,
+            discovery_result: Arc::new(Mutex::new(None)),
+            token_retry: None,
+            token_lookup_running: false,
+            token_result: Arc::new(Mutex::new(None)),
             rapid_restarts: 0,
             rapid_restart_since: None,
             dshvm,
@@ -159,8 +196,12 @@ impl App {
     fn init(&mut self) -> Result<(), String> {
         self.autostart = win::autostart::is_enabled();
         self.refresh_icon(true);
-        if !win::add_icon(self.hwnd, self.icon, &self.tooltip()) {
-            return Err("无法注册托盘图标".to_string());
+        self.icon_registered = win::add_icon(self.hwnd, self.icon, &self.tooltip());
+        if !self.icon_registered {
+            // Explorer may not be ready yet during sign-in. Keep running and
+            // retry from `tick` instead of failing the whole app.
+            self.warnings
+                .push(i18n::t(self.lang).tray_icon_failed.to_string());
         }
         unsafe {
             SetTimer(self.hwnd, TIMER_ID, 1000, None);
@@ -177,8 +218,14 @@ impl App {
         if self.settings.dsh.auto_start && self.server.state() == ServerState::Stopped {
             let _ = self.start_with_notice(false);
         }
-        if self.settings.ui.open_on_start && self.server.state() == ServerState::Running {
-            self.open_now();
+        if self.settings.ui.open_on_start {
+            match self.server.state() {
+                ServerState::Running
+                | ServerState::External
+                | ServerState::Starting
+                | ServerState::Restarting => self.request_open(),
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -190,8 +237,39 @@ impl App {
         if before != after {
             self.refresh_icon(false);
         }
-        if self.pending_open && matches!(after, ServerState::Running | ServerState::External) {
-            self.pending_open = false;
+        if !self.hidden
+            && self
+                .icon_state
+                .is_some_and(|(_, had_token)| had_token != self.server.has_token())
+        {
+            // The token can arrive after `Starting -> Running`; keep the center
+            // dot and the "no login token" tooltip honest.
+            self.refresh_icon(false);
+        }
+        if !self.hidden && self.last_tooltip_refresh.elapsed() >= Duration::from_secs(60) {
+            self.last_tooltip_refresh = Instant::now();
+            // The icon itself is cached; this refreshes the uptime tooltip.
+            self.refresh_icon(false);
+        }
+        if self.hidden && !after.is_active() {
+            // Keep the tray out of sight only while there is a service to keep.
+            self.show_tray();
+        }
+        if !self.icon_registered && !self.hidden {
+            self.icon_registered = win::add_icon(self.hwnd, self.icon, &self.tooltip());
+            if self.icon_registered {
+                self.refresh_icon(true);
+            }
+        }
+        if self.pending_open
+            && !self.hidden
+            && matches!(after, ServerState::Running | ServerState::External)
+            && (self.server.has_token()
+                || self
+                    .pending_open_at
+                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(2)))
+        {
+            self.cancel_open();
             self.open_now();
         }
         if self.server.take_restart_request() {
@@ -202,80 +280,151 @@ impl App {
             self.rapid_restart_since = None;
         }
         self.maybe_discover();
-        self.retry_bridge();
+        self.retry_token();
+    }
+
+    /// Put the tray icon back after a second launch or after a hidden host
+    /// noticed that the service is gone.
+    fn show_tray(&mut self) {
+        if !self.hidden {
+            return;
+        }
+        self.hidden = false;
+        self.icon_registered = win::add_icon(self.hwnd, self.icon, &self.tooltip());
+        if self.icon_registered {
+            self.refresh_icon(true);
+        }
+    }
+
+    /// "Hide tray (keep service)": the UI goes away but the process, the Job and
+    /// the stdout pipes stay alive. This is what keeps the service from dying of
+    /// EPIPE on its next log line.
+    fn hide_tray(&mut self) {
+        if self.hidden {
+            return;
+        }
+        win::remove_icon(self.hwnd);
+        self.hidden = true;
+        self.icon_registered = false;
     }
 
     /// Token for an instance the tray did not start: bridge first, cache second.
     /// The bridge is the only holder of a live token, so a restarted service
     /// gets a fresh one; the DPAPI cache covers a restarted tray.
     fn adopt_token(&self, instance: &discover::DshInstance) -> Option<String> {
-        bridge::session_url(instance).or_else(|| token::load_for(instance))
+        bridge::session_url(instance).or_else(|| token::load_for(&self.paths.session(), instance))
     }
 
-    /// An adopted service usually starts before the tray can see it, so the
-    /// bridge may answer only a few seconds later.
-    fn retry_bridge(&mut self) {
-        if self.server.state() != ServerState::External || self.server.has_token() {
+    /// Resolve a token off the UI thread. Used for owned instances whose stdout
+    /// did not yield one (a self-restart replacement) and for external ones.
+    fn retry_token(&mut self) {
+        let state = self.server.state();
+        if !matches!(state, ServerState::Running | ServerState::External)
+            || self.server.has_token()
+            || self.token_lookup_running
+        {
             return;
         }
         let now = Instant::now();
         if self
-            .bridge_retry
-            .is_some_and(|last| now.duration_since(last) < BRIDGE_RETRY_INTERVAL)
+            .token_retry
+            .is_some_and(|last| now.duration_since(last) < TOKEN_RETRY_INTERVAL)
         {
             return;
         }
-        self.bridge_retry = Some(now);
-        let Some(pid) = self.external_pid else {
+        let (Some(pid), Some(created)) = (self.server.pid(), self.server.created()) else {
             return;
         };
+        self.token_retry = Some(now);
+        self.token_lookup_running = true;
         let instance = discover::DshInstance {
             pid,
             port: self.server.port(),
-            created: discover::process_created(pid),
+            created: Some(created),
         };
-        if let Some(url) = bridge::session_url(&instance) {
-            self.server.mark_external(&instance, Some(url));
+        let session = self.paths.session();
+        let events = Arc::clone(&self.token_result);
+        let hwnd = self.hwnd as isize;
+        std::thread::spawn(move || {
+            let url =
+                bridge::session_url(&instance).or_else(|| token::load_for(&session, &instance));
+            if let Ok(mut slot) = events.lock() {
+                *slot = Some(TokenLookup { pid, url });
+            }
+            win::post_token_event(hwnd as HWND);
+        });
+    }
+
+    pub fn on_token_event(&mut self) {
+        self.token_lookup_running = false;
+        let result = self
+            .token_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(result) = result else {
+            return;
+        };
+        if self.server.pid() != Some(result.pid) {
+            self.token_retry = None;
+            return;
+        }
+        if let Some(url) = result.url {
+            self.server.set_token(Some(url));
             self.refresh_icon(true);
         }
     }
 
     /// Adopt a dsh the tray did not start. Opt-in: with `dsh.allow_external`
     /// off, a foreign instance stays unmanaged and the port is reported as
-    /// taken, though "Open Web UI" still reaches it. The one exception is the
-    /// service this tray left running on "exit tray".
+    /// taken, though "Open Web UI" still reaches it.
     fn adopt_external(
         &mut self,
         instance: &discover::DshInstance,
         notify: bool,
     ) -> Result<(), String> {
-        let left_by_us = left_running::take().is_some_and(|left| left.matches(instance));
-        if left_by_us {
-            // "Exit tray (keep service)" left this process running: take it
-            // back into a job so stop/restart work again instead of showing a
-            // read-only external instance.
-            let token = self.adopt_token(instance);
-            let version = crate::dsh::target::resolve(&self.settings)
-                .ok()
-                .and_then(|target| target.version);
-            if self.server.adopt(instance, token, version) {
-                self.port_blocked = false;
-                self.external_pid = None;
-                self.refresh_icon(true);
-                return Ok(());
-            }
-        }
-        if !self.settings.dsh.allow_external && !left_by_us {
+        if !self.settings.dsh.allow_external {
             let blocked = i18n::external_not_adopted(self.lang, instance.port, instance.pid);
-            self.unmanaged_external = true;
-            return Err(self.report_port_taken(blocked, notify));
+            self.port_blocked = false;
+            self.conflict_pid = Some(instance.pid);
+            self.failure_hint = Some(blocked.hint.clone());
+            self.server
+                .mark_unmanaged(instance, blocked.summary.clone());
+            self.refresh_icon(true);
+            let detail = format!("{}\n\n{}", blocked.summary, blocked.hint);
+            if notify {
+                win::warning(&detail);
+            }
+            return Err(detail);
         }
         self.port_blocked = false;
-        self.external_pid = Some(instance.pid);
-        let url = self.adopt_token(instance);
+        self.conflict_pid = None;
+        // Never make the UI thread wait for the bridge: adopt now, let the
+        // async token retry fill the URL in. The DPAPI cache is cheap enough.
+        let url = token::load_for(&self.paths.session(), instance);
+        self.token_retry = None;
         self.server.mark_external(instance, url);
         self.refresh_icon(true);
         Ok(())
+    }
+
+    /// Take an expected self-restart replacement, regardless of
+    /// `dsh.allow_external`: it appeared on the port we owned during our own
+    /// restart window.
+    fn adopt_replacement(&mut self, instance: &discover::DshInstance) -> bool {
+        let version = target::resolve(&self.settings, self.lang)
+            .ok()
+            .and_then(|target| target.version);
+        let token = token::load_for(&self.paths.session(), instance);
+        if self.server.adopt(instance, token, version) {
+            self.port_blocked = false;
+            self.conflict_pid = None;
+            self.token_retry = None;
+            self.refresh_icon(true);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn open_ui(&mut self) {
@@ -287,21 +436,45 @@ impl App {
                 }
                 self.open_now();
             }
+            ServerState::Unmanaged => {
+                if !self.open_unmanaged_external() {
+                    self.server.mark_stopped();
+                    self.request_open();
+                    if self.start_with_notice(true).is_err() {
+                        self.cancel_open();
+                    }
+                }
+            }
             ServerState::Stopped | ServerState::Failed => {
                 // A listener the tray will not adopt is still viewable; only
                 // the service operations stay unavailable.
                 if self.open_unmanaged_external() {
                     return;
                 }
-                self.pending_open = true;
+                self.request_open();
                 // A blocked port must not leave a pending open that fires the
                 // next time some later start succeeds.
                 if self.start_with_notice(true).is_err() {
-                    self.pending_open = false;
+                    self.cancel_open();
                 }
             }
-            _ => self.pending_open = true,
+            _ => self.request_open(),
         }
+    }
+
+    /// Ask for the Web UI to be opened once the service is usable. The short
+    /// grace period lets the token line arrive before the browser opens a bare
+    /// 401 URL.
+    fn request_open(&mut self) {
+        if !self.pending_open {
+            self.pending_open = true;
+            self.pending_open_at = Some(Instant::now());
+        }
+    }
+
+    fn cancel_open(&mut self) {
+        self.pending_open = false;
+        self.pending_open_at = None;
     }
 
     /// Open a dsh the tray does not own, looking its token up on demand. False
@@ -323,7 +496,9 @@ impl App {
         }
         let port = self.settings.dsh.port;
         match discover::inspect(&self.settings, port) {
-            Endpoint::Dsh(instance) => Some(external_web_url(self.adopt_token(&instance), port)),
+            Endpoint::Dsh(instance) => {
+                Some(external_web_url(self.adopt_token(&instance), instance.port))
+            }
             _ => None,
         }
     }
@@ -351,16 +526,19 @@ impl App {
                 }
             }
         }
-        match Server::start(&self.settings) {
+        match Server::start(&self.settings, self.paths.clone(), self.lang) {
             Ok(server) => {
                 self.port_blocked = false;
-                self.external_pid = None;
+                self.conflict_pid = None;
                 self.server = server;
                 self.refresh_icon(true);
                 Ok(())
             }
             Err(error) => {
                 self.port_blocked = false;
+                self.conflict_pid = None;
+                self.server.mark_failed(error.clone());
+                self.refresh_icon(true);
                 if notify {
                     win::fatal(&error);
                 }
@@ -388,17 +566,23 @@ impl App {
 
         let preferred = self.server.port();
         if server::port_open(preferred) {
-            let replaced = discover::inspect_profile(self.server.profile(), preferred);
-            if let Endpoint::Dsh(instance) = replaced {
-                let _ = self.adopt_external(&instance, false);
+            if let Some(instance) = discover::match_listener(self.server.profile(), preferred) {
+                if !self.adopt_replacement(&instance) {
+                    let blocked =
+                        i18n::external_not_adopted(self.lang, instance.port, instance.pid);
+                    self.failure_hint = Some(blocked.hint);
+                    self.conflict_pid = Some(instance.pid);
+                    self.server.mark_unmanaged(&instance, blocked.summary);
+                    self.refresh_icon(true);
+                }
                 return;
             }
         }
 
-        match Server::start_at(&self.settings, preferred) {
+        match Server::start_at(&self.settings, preferred, self.paths.clone(), self.lang) {
             Ok(server) => {
                 self.port_blocked = false;
-                self.external_pid = None;
+                self.conflict_pid = None;
                 self.server = server;
                 self.refresh_icon(true);
             }
@@ -409,9 +593,9 @@ impl App {
         }
     }
 
-    /// Poll discovery only when no child is owned. A conflict is remembered
-    /// until the port frees up, so a hostile listener cannot stall the UI with
-    /// repeated HTTP probes.
+    /// Poll discovery only when no child is owned. The probe runs off the UI
+    /// thread; a conflict is remembered until the port frees up or its pid
+    /// changes, so a hostile listener cannot stall the tray.
     fn maybe_discover(&mut self) {
         if self.server.state().is_owned() {
             return;
@@ -419,28 +603,55 @@ impl App {
         if self.last_discovery.elapsed() < DISCOVERY_INTERVAL {
             return;
         }
-        self.last_discovery = Instant::now();
         let port = self.settings.dsh.port;
         let state = self.server.state();
 
         if !server::port_open(port) {
-            let was_blocked = self.port_blocked;
-            self.port_blocked = false;
-            self.external_pid = None;
-            if state == ServerState::External || (state == ServerState::Failed && was_blocked) {
-                self.server.mark_stopped();
-                self.refresh_icon(true);
-            }
+            self.last_discovery = Instant::now();
+            self.reset_port();
             return;
         }
 
-        match state {
-            ServerState::Stopped => self.discover_external(false),
-            ServerState::External if discover::listener_pid(port) != self.external_pid => {
-                self.discover_external(false);
-            }
-            _ => {}
+        let pid = discover::listener_pid(port);
+        let now = Instant::now();
+        let retry_conflict = self.conflict_retry_at.is_some_and(|at| now >= at);
+        let should_probe = match state {
+            ServerState::Stopped => true,
+            ServerState::External | ServerState::Unmanaged => pid != self.server.pid(),
+            ServerState::Failed if self.port_blocked => pid != self.conflict_pid || retry_conflict,
+            _ => false,
+        };
+        if !should_probe || self.discovery_running {
+            return;
         }
+        self.last_discovery = now;
+        self.discovery_running = true;
+        let settings = self.settings.clone();
+        let events = Arc::clone(&self.discovery_result);
+        let hwnd = self.hwnd as isize;
+        std::thread::spawn(move || {
+            let endpoint = discover::inspect(&settings, port);
+            if let Ok(mut slot) = events.lock() {
+                *slot = Some(endpoint);
+            }
+            win::post_discovery_event(hwnd as HWND);
+        });
+    }
+
+    pub fn on_discovery_event(&mut self) {
+        self.discovery_running = false;
+        let endpoint = self
+            .discovery_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(endpoint) = endpoint else {
+            return;
+        };
+        if self.server.state().is_owned() {
+            return;
+        }
+        self.apply_endpoint(endpoint, false);
     }
 
     fn discover_external(&mut self, notify: bool) {
@@ -449,50 +660,49 @@ impl App {
         }
         let port = self.settings.dsh.port;
         if !server::port_open(port) {
-            let was_blocked = self.port_blocked;
-            self.port_blocked = false;
-            self.external_pid = None;
-            if self.server.state() == ServerState::External
-                || (self.server.state() == ServerState::Failed && was_blocked)
-            {
-                self.server.mark_stopped();
-                self.refresh_icon(true);
-            }
+            self.reset_port();
             return;
         }
+        let endpoint = discover::inspect(&self.settings, port);
+        self.apply_endpoint(endpoint, notify);
+    }
 
-        match discover::inspect(&self.settings, port) {
-            Endpoint::Free => {
-                let was_blocked = self.port_blocked;
-                self.port_blocked = false;
-                self.external_pid = None;
-                if self.server.state() == ServerState::External
-                    || (self.server.state() == ServerState::Failed && was_blocked)
-                {
-                    self.server.mark_stopped();
-                    self.refresh_icon(true);
-                }
-            }
+    fn apply_endpoint(&mut self, endpoint: Endpoint, notify: bool) {
+        match endpoint {
+            Endpoint::Free => self.reset_port(),
             Endpoint::Dsh(instance) => {
-                if !self.settings.dsh.allow_external {
-                    // The refusal is already recorded; do not repeat it every
-                    // 3 s poll while the same instance stays on the port.
-                    if !self.port_blocked || self.server.state() != ServerState::Failed {
-                        let _ = self.adopt_external(&instance, notify);
-                    }
-                    return;
-                }
-                if self.server.state() != ServerState::External
-                    || self.server.port() != instance.port
-                {
+                let same =
+                    self.server.pid() == Some(instance.pid) && self.server.port() == instance.port;
+                let already = if self.settings.dsh.allow_external {
+                    self.server.state() == ServerState::External && same
+                } else {
+                    self.server.state() == ServerState::Unmanaged && same
+                };
+                if !already {
                     let _ = self.adopt_external(&instance, notify);
                 }
             }
             Endpoint::Other(other) => {
-                if !self.port_blocked || self.server.state() != ServerState::Failed {
+                self.conflict_retry_at = Some(Instant::now() + CONFLICT_RETRY_INTERVAL);
+                if self.server.state() != ServerState::Failed
+                    || self.conflict_pid != Some(other.pid)
+                {
                     self.report_conflict(&other, notify);
                 }
             }
+        }
+    }
+
+    fn reset_port(&mut self) {
+        let state = self.server.state();
+        let interesting = matches!(state, ServerState::External | ServerState::Unmanaged)
+            || (state == ServerState::Failed && self.port_blocked);
+        self.port_blocked = false;
+        self.conflict_pid = None;
+        self.conflict_retry_at = None;
+        if interesting {
+            self.server.mark_stopped();
+            self.refresh_icon(true);
         }
     }
 
@@ -508,13 +718,9 @@ impl App {
             OtherReason::AccessDenied => strings.conflict_access,
         };
         let blocked = i18n::port_conflict(self.lang, other.port, other.pid, name, reason);
-        self.report_port_taken(blocked, notify)
-    }
-
-    /// Record that the port is not available to the tray and show why.
-    fn report_port_taken(&mut self, blocked: i18n::Blocked, notify: bool) -> String {
         self.port_blocked = true;
-        self.external_pid = None;
+        self.conflict_pid = Some(other.pid);
+        self.conflict_retry_at = Some(Instant::now() + CONFLICT_RETRY_INTERVAL);
         self.failure_hint = Some(blocked.hint.clone());
         self.server.mark_failed(blocked.summary.clone());
         self.refresh_icon(true);
@@ -530,17 +736,11 @@ impl App {
         self.failure_hint.as_deref()
     }
 
-    /// True while the port holds a dsh the tray does not manage, so "exit and
-    /// stop service" would stop nothing.
-    pub fn has_unmanaged_external(&self) -> bool {
-        self.unmanaged_external
-    }
-
     pub fn stop(&mut self) {
         if self.server.state().is_owned() {
             self.server.stop();
             self.port_blocked = false;
-            self.external_pid = None;
+            self.conflict_pid = None;
             self.refresh_icon(true);
         }
     }
@@ -573,7 +773,10 @@ impl App {
                 self.refresh_update_target();
                 if self.server.state().is_owned() {
                     self.restart();
-                } else if self.server.state() == ServerState::External {
+                } else if matches!(
+                    self.server.state(),
+                    ServerState::External | ServerState::Unmanaged
+                ) {
                     win::warning(strings.external_version_hint);
                 }
             }
@@ -621,7 +824,7 @@ impl App {
         };
         self.update_installing = true;
         let events = Arc::clone(&self.update_events);
-        let log = paths::log_dir().join("update.log");
+        let log = self.paths.update_log();
         let hwnd = self.hwnd as isize;
         std::thread::spawn(move || {
             let result = update::install_and_switch(&dshvm, &version, &log);
@@ -669,7 +872,10 @@ impl App {
                         self.refresh_update_target();
                         if self.server.state().is_owned() {
                             self.restart();
-                        } else if self.server.state() == ServerState::External {
+                        } else if matches!(
+                            self.server.state(),
+                            ServerState::External | ServerState::Unmanaged
+                        ) {
                             win::warning(strings.external_version_hint);
                         }
                         win::about(
@@ -714,36 +920,65 @@ impl App {
     fn handle_control(&mut self, command: ControlCommand) -> String {
         match command {
             ControlCommand::Status => control::status_response(self),
+            ControlCommand::Show => {
+                self.show_tray();
+                control::ok_response()
+            }
             ControlCommand::Open => {
                 match self.server.state() {
                     ServerState::Running | ServerState::External => self.open_now(),
+                    ServerState::Unmanaged => {
+                        if self.open_unmanaged_external() {
+                            return control::ok_response();
+                        }
+                        self.server.mark_stopped();
+                        self.request_open();
+                        if let Err(error) = self.start_with_notice(false) {
+                            self.cancel_open();
+                            return control::error_response(&error);
+                        }
+                    }
                     _ => {
                         if self.open_unmanaged_external() {
                             return control::ok_response();
                         }
-                        self.pending_open = true;
+                        self.request_open();
                         if let Err(error) = self.start_with_notice(false) {
-                            self.pending_open = false;
+                            self.cancel_open();
                             return control::error_response(&error);
                         }
                     }
                 }
                 control::ok_response()
             }
-            ControlCommand::Start => match self.start_with_notice(false) {
-                Ok(()) => control::ok_response(),
-                Err(error) => control::error_response(&error),
-            },
+            ControlCommand::Start => {
+                if matches!(
+                    self.server.state(),
+                    ServerState::External | ServerState::Unmanaged
+                ) {
+                    return control::error_response(i18n::t(self.lang).read_only_error);
+                }
+                match self.start_with_notice(false) {
+                    Ok(()) => control::ok_response(),
+                    Err(error) => control::error_response(&error),
+                }
+            }
             ControlCommand::Stop => {
-                if self.server.state() == ServerState::External {
-                    return control::error_response("external instance is read-only");
+                if matches!(
+                    self.server.state(),
+                    ServerState::External | ServerState::Unmanaged
+                ) {
+                    return control::error_response(i18n::t(self.lang).read_only_error);
                 }
                 self.stop();
                 control::ok_response()
             }
             ControlCommand::Restart => {
-                if self.server.state() == ServerState::External {
-                    return control::error_response("external instance is read-only");
+                if matches!(
+                    self.server.state(),
+                    ServerState::External | ServerState::Unmanaged
+                ) {
+                    return control::error_response(i18n::t(self.lang).read_only_error);
                 }
                 if self.server.state().is_owned() {
                     self.rapid_restarts = 0;
@@ -756,6 +991,9 @@ impl App {
                 }
             }
             ControlCommand::Quit { keep_server } => {
+                if keep_server && !self.server.state().is_active() {
+                    return control::error_response("no running service to keep");
+                }
                 self.quit(keep_server);
                 control::ok_response()
             }
@@ -787,8 +1025,12 @@ impl App {
     }
 
     pub fn re_add_icon(&mut self) {
-        if !self.icon.is_null() {
-            win::add_icon(self.hwnd, self.icon, &self.tooltip());
+        if self.hidden || self.icon.is_null() {
+            return;
+        }
+        self.icon_registered = win::add_icon(self.hwnd, self.icon, &self.tooltip());
+        if self.icon_registered {
+            self.refresh_icon(true);
         }
     }
 
@@ -802,7 +1044,7 @@ impl App {
 
     fn toggle_autostart(&mut self) {
         let next = !self.autostart;
-        match win::autostart::set(next) {
+        match win::autostart::set(next, self.lang) {
             Ok(()) => self.autostart = next,
             Err(error) => win::fatal(&error),
         }
@@ -818,7 +1060,7 @@ impl App {
     }
 
     fn open_log_folder(&mut self) {
-        let _ = win::shell::open(&paths::log_dir().display().to_string());
+        let _ = win::shell::open(&self.paths.log_dir().display().to_string());
     }
 
     fn open_config(&mut self) {
@@ -851,22 +1093,23 @@ impl App {
     }
 
     fn open_dsh_home(&mut self) {
-        let home = match self.settings.dsh.home.trim() {
-            "" => paths::dsh_home(),
-            home => PathBuf::from(paths::expand(home)),
-        };
+        let home = target::home_or_default(&self.settings);
         let _ = win::shell::open(&home.display().to_string());
     }
 
     fn about(&mut self) {
+        let strings = i18n::t(self.lang);
         let mut text = format!(
-            "{}\n\n版本 {}\n配置 {}",
-            i18n::t(self.lang).about_text,
+            "{}\n\n{} {}\n{} {}",
+            strings.about_text,
+            strings.about_version,
             env!("CARGO_PKG_VERSION"),
+            strings.about_config,
             self.config_path.display()
         );
         if !self.warnings.is_empty() {
-            text.push_str("\n\n配置警告：");
+            text.push_str("\n\n");
+            text.push_str(strings.about_warnings);
             for warning in &self.warnings {
                 text.push_str("\n· ");
                 text.push_str(warning);
@@ -875,7 +1118,8 @@ impl App {
         if self.server.state() == ServerState::Failed {
             let lines = self.server.last_lines();
             if !lines.is_empty() {
-                text.push_str("\n\n最近的输出：");
+                text.push_str("\n\n");
+                text.push_str(strings.about_recent_output);
                 for line in lines.iter().rev().take(8).rev() {
                     text.push('\n');
                     text.push_str(line);
@@ -886,31 +1130,12 @@ impl App {
     }
 
     fn quit(&mut self, keep_server: bool) {
-        if keep_server {
-            self.remember_left_running();
-            self.server.detach();
-        } else {
-            left_running::forget();
-            self.server.stop();
+        if keep_server && self.server.state().is_active() {
+            self.hide_tray();
+            return;
         }
+        self.server.stop();
         unsafe { DestroyWindow(self.hwnd) };
-    }
-
-    /// "Exit tray (keep service)" leaves a dsh the next tray instance must still
-    /// recognize as its own, even with `dsh.allow_external` off. Only a service
-    /// this tray owns is recorded; an adopted external instance is not.
-    fn remember_left_running(&mut self) {
-        if !self.server.state().is_owned() {
-            return;
-        }
-        let (Some(pid), Some(created)) = (self.server.pid(), self.server.created()) else {
-            return;
-        };
-        left_running::remember(&discover::DshInstance {
-            pid,
-            port: self.server.port(),
-            created: Some(created),
-        });
     }
 
     pub fn status_line(&self) -> String {
@@ -943,7 +1168,7 @@ impl App {
         }
         if matches!(
             self.server.state(),
-            ServerState::Running | ServerState::External
+            ServerState::Running | ServerState::External | ServerState::Unmanaged
         ) && !self.server.has_token()
         {
             text.push_str(" · ");
@@ -965,27 +1190,32 @@ impl App {
             ServerState::Starting => strings.state_starting,
             ServerState::Running => strings.state_running,
             ServerState::External => strings.state_external,
+            ServerState::Unmanaged => strings.state_unmanaged,
             ServerState::Restarting => strings.state_restarting,
             ServerState::Failed => strings.state_failed,
         }
     }
 
     fn refresh_icon(&mut self, force: bool) {
-        // The hint belongs to a failed attempt; drop it once the state moves on.
-        if self.server.state() != ServerState::Failed {
+        // The hint belongs to a failed attempt or an unmanaged instance; drop it
+        // once the state moves on.
+        if !matches!(
+            self.server.state(),
+            ServerState::Failed | ServerState::Unmanaged
+        ) {
             self.failure_hint = None;
-            self.unmanaged_external = false;
         }
         let state = match self.server.state() {
             ServerState::Stopped => IconState::Stopped,
             ServerState::Starting => IconState::Starting,
             ServerState::Running => IconState::Running,
             ServerState::External => IconState::External,
+            ServerState::Unmanaged => IconState::Unmanaged,
             ServerState::Restarting => IconState::Restarting,
             ServerState::Failed => IconState::Failed,
         };
         let has_token = self.server.has_token();
-        if force || self.icon_state != Some((state, has_token)) {
+        if !self.hidden && (force || self.icon_state != Some((state, has_token))) {
             let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
             let icon = icon::create(state, has_token, size);
             if !icon.is_null() {
@@ -994,7 +1224,7 @@ impl App {
                 self.icon_state = Some((state, has_token));
             }
         }
-        if !self.icon.is_null() {
+        if !self.hidden && self.icon_registered && !self.icon.is_null() {
             win::update_icon(self.hwnd, self.icon, &self.tooltip(), false);
         }
     }
@@ -1011,5 +1241,15 @@ mod tests {
             "http://127.0.0.1:3080/?token=t"
         );
         assert_eq!(external_web_url(None, 3080), "http://127.0.0.1:3080");
+    }
+
+    #[test]
+    fn the_instance_key_is_stable_and_profile_scoped() {
+        let settings = Settings::default();
+        let key = instance_key(&settings);
+        assert_eq!(key, instance_key(&settings.clone()));
+        let mut other = settings.clone();
+        other.dsh.profile = "tui".to_string();
+        assert_ne!(key, instance_key(&other));
     }
 }

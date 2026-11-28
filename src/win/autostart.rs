@@ -3,6 +3,8 @@
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 
+use crate::i18n::{self, Lang};
+
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE_NAME: &str = "dsh-tray";
 
@@ -25,20 +27,35 @@ fn matches_current_exe(registered: &str) -> bool {
     registered.trim().eq_ignore_ascii_case(&quoted)
 }
 
-pub fn set(enabled: bool) -> Result<(), String> {
+pub fn set(enabled: bool, lang: Lang) -> Result<(), String> {
     let key = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(RUN_KEY, KEY_READ | KEY_SET_VALUE)
-        .map_err(|error| format!("打开 Run 注册表失败：{error}"))?;
+        .map_err(|error| {
+            i18n::t(lang)
+                .err_autostart_open
+                .replace("{error}", &error.to_string())
+        })?;
     if enabled {
-        let exe =
-            std::env::current_exe().map_err(|error| format!("读取当前 exe 路径失败：{error}"))?;
+        let exe = std::env::current_exe().map_err(|error| {
+            i18n::t(lang)
+                .err_autostart_read
+                .replace("{error}", &error.to_string())
+        })?;
         key.set_value(VALUE_NAME, &format!("\"{}\"", exe.display()))
-            .map_err(|error| format!("写入开机自启失败：{error}"))?;
+            .map_err(|error| {
+                i18n::t(lang)
+                    .err_autostart_write
+                    .replace("{error}", &error.to_string())
+            })?;
     } else {
         match key.delete_value(VALUE_NAME) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("删除开机自启失败：{error}")),
+            Err(error) => {
+                return Err(i18n::t(lang)
+                    .err_autostart_delete
+                    .replace("{error}", &error.to_string()));
+            }
         }
     }
     Ok(())

@@ -4,7 +4,7 @@
 //! a restarted dsh cannot inherit an old token. The URL is encrypted with the
 //! current Windows user's DPAPI key and is never written to logs or status.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr;
 use std::slice;
 
@@ -21,26 +21,19 @@ const ENTROPY: &[u8] = b"dsh-tray/session/v1";
 const MAX_BLOB: usize = 16 * 1024;
 
 /// Persist the URL for a live process. Errors never contain the URL.
-pub fn save(pid: u32, created: u64, port: u16, url: &str) -> Result<(), String> {
-    let path = session_path();
-    save_to(&path, pid, created, port, url)
+pub fn save(path: &Path, pid: u32, created: u64, port: u16, url: &str) -> Result<(), String> {
+    save_to(path, pid, created, port, url)
 }
 
 /// Return the cached URL only when the same process and port still own it.
-pub fn load_for(instance: &DshInstance) -> Option<String> {
-    let path = session_path();
-    load_from(&path, instance)
+pub fn load_for(path: &Path, instance: &DshInstance) -> Option<String> {
+    load_from(path, instance)
 }
 
 /// Remove the cache when the service is stopped or its process disappears.
-pub fn clear() {
-    let path = session_path();
-    let _ = std::fs::remove_file(&path);
+pub fn clear(path: &Path) {
+    let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(path.with_extension("tmp"));
-}
-
-fn session_path() -> PathBuf {
-    crate::paths::local_dir().join("session.bin")
 }
 
 fn save_to(path: &Path, pid: u32, created: u64, port: u16, url: &str) -> Result<(), String> {
@@ -196,6 +189,8 @@ unsafe fn output_bytes(output: &CRYPT_INTEGER_BLOB) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn temp_path(name: &str) -> PathBuf {

@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use crate::i18n::{self, Lang};
 use crate::paths;
 use crate::settings::Settings;
 
@@ -17,11 +18,30 @@ pub struct DshTarget {
     pub version: Option<String>,
 }
 
-pub fn resolve(settings: &Settings) -> Result<DshTarget, String> {
-    let profile = match settings.dsh.profile.trim() {
+/// The profile name actually used after defaulting (`""` means `web`).
+pub fn profile(settings: &Settings) -> String {
+    match settings.dsh.profile.trim() {
         "" => "web".to_string(),
         profile => profile.to_string(),
-    };
+    }
+}
+
+/// The `DSH_HOME` the tray would set: explicit config, else dshvm's
+/// `active-data.txt`, else `None` (inherit the environment).
+pub fn resolved_home(settings: &Settings) -> Option<PathBuf> {
+    match settings.dsh.home.trim() {
+        "" => dshvm_active_home(),
+        home => Some(PathBuf::from(paths::expand(home))),
+    }
+}
+
+/// The directory "Open DSH home" should open, resolving dshvm's pointer.
+pub fn home_or_default(settings: &Settings) -> PathBuf {
+    resolved_home(settings).unwrap_or_else(paths::dsh_home)
+}
+
+pub fn resolve(settings: &Settings, lang: Lang) -> Result<DshTarget, String> {
+    let profile = profile(settings);
     let node = match settings.dsh.node.trim() {
         "" => "node.exe".to_string(),
         node => paths::expand(node),
@@ -30,22 +50,17 @@ pub fn resolve(settings: &Settings) -> Result<DshTarget, String> {
         "" => discover_bin(),
         command => Some(PathBuf::from(paths::expand(command))),
     }
-    .ok_or_else(|| {
-        "找不到 DeepSeek Harness 的 bin.js：请在 tray.yml 里设置 dsh.command，或安装 dsh / dshvm"
-            .to_string()
-    })?;
+    .ok_or_else(|| i18n::t(lang).err_bin_missing.to_string())?;
     if !bin.is_file() {
-        return Err(format!("dsh bin.js 不存在：{}", bin.display()));
+        return Err(i18n::t(lang)
+            .err_bin_not_file
+            .replace("{path}", &bin.display().to_string()));
     }
-    let home = match settings.dsh.home.trim() {
-        "" => dshvm_active_home(),
-        home => Some(PathBuf::from(paths::expand(home))),
-    };
     Ok(DshTarget {
         node,
         bin,
         profile,
-        home,
+        home: resolved_home(settings),
         version: dshvm_active_version(),
     })
 }
@@ -123,5 +138,14 @@ mod tests {
         let value = dir.join("value.txt");
         std::fs::write(&value, "0.2.1-rc.2\n").expect("write");
         assert_eq!(read_trim(&value).as_deref(), Some("0.2.1-rc.2"));
+    }
+
+    #[test]
+    fn profile_defaults_to_web() {
+        let mut settings = Settings::default();
+        settings.dsh.profile = "  ".to_string();
+        assert_eq!(profile(&settings), "web");
+        settings.dsh.profile = "tui".to_string();
+        assert_eq!(profile(&settings), "tui");
     }
 }

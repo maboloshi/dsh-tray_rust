@@ -41,6 +41,11 @@ const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
 const HTTP_TIMEOUT_MS: i32 = 700;
 /// The sign-in page carries its marker well past the head of the document.
 const BODY_LIMIT: usize = 8 * 1024;
+/// A wildcard (0.0.0.0) bind is stored as zero in the MIB table.
+const LISTEN_ANY_ADDR: u32 = 0;
+/// MIB rows keep the address in network byte order; read through native bytes so
+/// `127.0.0.1` compares correctly on little-endian Windows.
+const LISTEN_LOOPBACK_ADDR: u32 = u32::from_ne_bytes([127, 0, 0, 1]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DshInstance {
@@ -146,12 +151,38 @@ pub fn inspect_profile(profile: &str, port: u16) -> Endpoint {
     })
 }
 
+/// Command-line-only match for a listener. Used inside the self-restart window
+/// where an HTTP probe would freeze the UI thread once per second; the process
+/// fingerprint is enough to recognise the replacement we already own.
+pub fn match_listener(profile: &str, port: u16) -> Option<DshInstance> {
+    let pid = listener_pid(port)?;
+    let info = process_info(pid).ok()?;
+    let command_line = info.command_line.as_deref()?;
+    command_line_matches(command_line, profile).then_some(DshInstance {
+        pid,
+        port,
+        created: info.created,
+    })
+}
+
 /// Find the IPv4 process id owning a listening TCP port.
+///
+/// Only loopback- and wildcard-bound listeners count: a program bound to a LAN
+/// address is not reachable at `127.0.0.1:port`, so it is not the dsh the tray
+/// talks to.
 pub fn listener_pid(port: u16) -> Option<u32> {
     let rows = listening_rows()?;
     rows.into_iter()
-        .find(|row| u16::from_be((row.dwLocalPort & 0xffff) as u16) == port)
+        .find(|row| {
+            u16::from_be((row.dwLocalPort & 0xffff) as u16) == port
+                && listens_on_loopback(row.dwLocalAddr)
+        })
         .map(|row| row.dwOwningPid)
+}
+
+/// Whether a MIB local address is reachable through loopback.
+fn listens_on_loopback(address: u32) -> bool {
+    address == LISTEN_ANY_ADDR || address == LISTEN_LOOPBACK_ADDR
 }
 
 fn listening_rows() -> Option<Vec<MIB_TCPROW_OWNER_PID>> {
@@ -269,20 +300,35 @@ fn args_match(args: &[String], profile: &str) -> bool {
             "--patch" | "--from-default-profile" => {
                 index += 2;
             }
-            _ if argument.starts_with('-') => {
-                index += 1;
-            }
             _ => {
-                if selected.is_none() {
-                    selected = Some(argument);
+                if let Some(value) = profile_assignment(argument) {
+                    if selected.is_some() {
+                        return false;
+                    }
+                    selected = Some(value);
+                    index += 1;
+                } else if argument.starts_with('-') {
+                    index += 1;
+                } else {
+                    if selected.is_none() {
+                        selected = Some(argument);
+                    }
+                    // The first positional argument starts the app's own arguments.
+                    break;
                 }
-                // The first positional argument starts the app's own arguments.
-                break;
             }
         }
     }
 
     selected == Some(profile)
+}
+
+/// The `--profile=web` / `-p=web` spelling; an empty value selects nothing.
+fn profile_assignment(argument: &str) -> Option<&str> {
+    let value = argument
+        .strip_prefix("--profile=")
+        .or_else(|| argument.strip_prefix("-p="))?;
+    (!value.is_empty()).then_some(value)
 }
 
 /// dsh ships two layouts: npm's `@deepseek-ai/dsh/lib/bin.js` and dshvm's
@@ -571,6 +617,36 @@ mod tests {
     }
 
     #[test]
+    fn accepts_profile_assignment_forms() {
+        assert!(args_match(
+            &args(&["node.exe", BIN, "--profile=web"]),
+            "web"
+        ));
+        assert!(args_match(
+            &args(&["node.exe", BIN, "-p=web", "--no-open"]),
+            "web"
+        ));
+    }
+
+    #[test]
+    fn rejects_conflicting_or_other_profile_assignments() {
+        assert!(!args_match(
+            &args(&["node.exe", BIN, "--profile", "web", "--profile=tui"]),
+            "web"
+        ));
+        assert!(!args_match(
+            &args(&["node.exe", BIN, "--profile=tui", "--profile", "web"]),
+            "web"
+        ));
+        assert!(!args_match(
+            &args(&["node.exe", BIN, "--profile=tui"]),
+            "web"
+        ));
+        assert!(!args_match(&args(&["node.exe", BIN, "-p=tui"]), "web"));
+        assert!(!args_match(&args(&["node.exe", BIN, "--profile="]), "web"));
+    }
+
+    #[test]
     fn accepts_both_bin_js_layouts() {
         assert!(is_dsh_bin(
             r"C:\Users\x\node_modules\@deepseek-ai\dsh\lib\bin.js"
@@ -622,6 +698,24 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let port = listener.local_addr().expect("addr").port();
         assert_eq!(listener_pid(port), Some(std::process::id()));
+    }
+
+    #[test]
+    fn only_loopback_and_wildcard_listeners_count() {
+        assert!(listens_on_loopback(0));
+        assert!(listens_on_loopback(u32::from_ne_bytes([127, 0, 0, 1])));
+        assert!(!listens_on_loopback(u32::from_ne_bytes([192, 168, 1, 5])));
+        assert!(!listens_on_loopback(u32::from_ne_bytes([127, 0, 0, 2])));
+    }
+
+    #[test]
+    fn a_listener_bound_to_another_loopback_address_is_not_matched() {
+        // Binding outside 127.0.0.1 proves the filter is not merely "any row".
+        let Ok(listener) = TcpListener::bind(("127.0.0.2", 0)) else {
+            return;
+        };
+        let port = listener.local_addr().expect("addr").port();
+        assert_eq!(listener_pid(port), None);
     }
 
     #[test]

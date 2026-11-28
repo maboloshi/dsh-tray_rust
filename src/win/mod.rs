@@ -21,11 +21,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::App;
+use crate::i18n::{self, Lang};
 use crate::settings::DarkMenu;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_UPDATE_EVENT: u32 = WM_APP + 2;
 pub const WM_CONTROL: u32 = WM_APP + 3;
+pub const WM_TOKEN_EVENT: u32 = WM_APP + 4;
+pub const WM_DISCOVERY_EVENT: u32 = WM_APP + 5;
 const TRAY_ID: u32 = 1;
 
 /// The event a keyboard activation sends besides `NIN_SELECT`. `windows-sys`
@@ -35,7 +38,7 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
 /// Create the (never shown) window that owns the tray icon and receives menu
 /// commands. `app` must outlive the window.
-pub fn create_message_window(app: *mut App) -> Result<HWND, String> {
+pub fn create_message_window(app: *mut App, lang: Lang) -> Result<HWND, String> {
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let class_name = wide("DshTrayMessageWindow");
@@ -67,7 +70,7 @@ pub fn create_message_window(app: *mut App) -> Result<HWND, String> {
             std::ptr::null(),
         );
         if hwnd.is_null() {
-            return Err("无法创建托盘消息窗口".to_string());
+            return Err(i18n::t(lang).err_window_create.to_string());
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
         Ok(hwnd)
@@ -113,6 +116,20 @@ pub fn remove_icon(hwnd: HWND) {
 pub fn post_update_event(hwnd: HWND) {
     unsafe {
         PostMessageW(hwnd, WM_UPDATE_EVENT, 0, 0);
+    }
+}
+
+/// Wake the UI thread after a background token lookup finishes.
+pub fn post_token_event(hwnd: HWND) {
+    unsafe {
+        PostMessageW(hwnd, WM_TOKEN_EVENT, 0, 0);
+    }
+}
+
+/// Wake the UI thread after a background port inspection finishes.
+pub fn post_discovery_event(hwnd: HWND) {
+    unsafe {
+        PostMessageW(hwnd, WM_DISCOVERY_EVENT, 0, 0);
     }
 }
 
@@ -277,6 +294,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_CONTROL => {
                 (*app).on_control();
+                0
+            }
+            WM_TOKEN_EVENT => {
+                (*app).on_token_event();
+                0
+            }
+            WM_DISCOVERY_EVENT => {
+                (*app).on_discovery_event();
                 0
             }
             WM_DESTROY => {

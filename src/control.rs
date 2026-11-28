@@ -8,11 +8,12 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::ptr;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, HWND, LocalFree,
+    CloseHandle, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, HWND,
+    LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -23,7 +24,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -33,6 +34,9 @@ use crate::win;
 
 const REQUEST_LIMIT: usize = 4096;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A client that connects and never sends a request must not wedge the tray.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_POLL: Duration = Duration::from_millis(10);
 
 /// SDDL: protected DACL, full access for the object owner only.
 const SDDL: &str = "D:P(A;;GA;;;OW)";
@@ -44,6 +48,7 @@ pub enum Command {
     Start,
     Stop,
     Restart,
+    Show,
     Quit { keep_server: bool },
 }
 
@@ -65,7 +70,7 @@ impl ControlServer {
         let (sender, receiver) = mpsc::channel();
         std::thread::Builder::new()
             .name("dsh-tray-control".to_string())
-            .spawn(move || serve(pipe, hwnd, name, sender))
+            .spawn(move || serve(pipe, hwnd, sender))
             .map_err(|_| "cannot start control thread".to_string())?;
         Ok(Self { receiver })
     }
@@ -150,6 +155,23 @@ pub fn run_cli(settings: &Settings, args: &[String]) -> Option<i32> {
     Some(0)
 }
 
+/// Ask the already-running tray to re-add its icon. Used when a second launch
+/// finds the single-instance mutex held instead of exiting silently.
+pub fn show_existing(settings: &Settings) -> bool {
+    let Ok(mut file) = connect(&pipe_name(settings)) else {
+        return false;
+    };
+    if file
+        .write_all(b"{\"v\":1,\"cmd\":\"show\"}\n")
+        .and_then(|_| file.flush())
+        .is_err()
+    {
+        return false;
+    }
+    // Do not wait for the reply: a busy UI must not make a second launch hang.
+    true
+}
+
 fn parse_cli(args: &[String]) -> Option<(Command, bool)> {
     let (name, rest) = args.split_first()?;
     let command = match name.as_str() {
@@ -165,6 +187,8 @@ fn parse_cli(args: &[String]) -> Option<(Command, bool)> {
         "start" if rest.is_empty() => Command::Start,
         "stop" if rest.is_empty() => Command::Stop,
         "restart" if rest.is_empty() => Command::Restart,
+        "show" if rest.is_empty() => Command::Show,
+        "hide" if rest.is_empty() => Command::Quit { keep_server: true },
         "quit" => match rest {
             [] => Command::Quit { keep_server: false },
             [flag] if flag == "--keep-server" => Command::Quit { keep_server: true },
@@ -182,13 +206,14 @@ fn command_name(command: Command) -> &'static str {
         Command::Start => "start",
         Command::Stop => "stop",
         Command::Restart => "restart",
+        Command::Show => "show",
         Command::Quit { .. } => "quit",
     }
 }
 
 fn usage() {
     eprintln!(
-        "usage: dsh-tray.exe [status [--json] | open | start | stop | restart | quit [--keep-server]]"
+        "usage: dsh-tray.exe [status [--json] | open | start | stop | restart | show | hide | quit [--keep-server]]"
     );
 }
 
@@ -230,30 +255,23 @@ fn connect(name: &str) -> Result<std::fs::File, String> {
     ))
 }
 
-fn serve(pipe: isize, hwnd: isize, name: String, sender: Sender<Request>) {
-    let mut pipe = pipe as HANDLE;
+fn serve(pipe: isize, hwnd: isize, sender: Sender<Request>) {
+    let pipe = pipe as HANDLE;
     loop {
         if !accept(pipe) {
             unsafe { CloseHandle(pipe) };
             break;
         }
-        let line = read_line(pipe);
-        let Some(command) = line.as_deref().and_then(parse_request) else {
-            write_line(pipe, &error_response("invalid request"));
-            unsafe {
-                DisconnectNamedPipe(pipe);
-                CloseHandle(pipe);
-            }
-            pipe = match create_pipe(&name) {
-                Some(pipe) => pipe,
-                None => break,
-            };
+        let Some(command) = read_line(pipe).as_deref().and_then(parse_request) else {
+            let _ = write_line(pipe, &error_response("invalid request"));
+            unsafe { DisconnectNamedPipe(pipe) };
             continue;
         };
 
-        if let Command::Quit { .. } = command {
-            // Acknowledge before the UI thread destroys the window.
-            write_line(pipe, &ok_response());
+        if let Command::Quit { keep_server: false } = command {
+            // Acknowledge before the UI thread destroys the window. A keep
+            // request, in contrast, keeps this pipe alive.
+            let _ = write_line(pipe, &ok_response());
             unsafe {
                 DisconnectNamedPipe(pipe);
                 CloseHandle(pipe);
@@ -277,15 +295,8 @@ fn serve(pipe: isize, hwnd: isize, name: String, sender: Sender<Request>) {
         let response = response
             .recv_timeout(RESPONSE_TIMEOUT)
             .unwrap_or_else(|_| error_response("tray did not respond"));
-        write_line(pipe, &response);
-        unsafe {
-            DisconnectNamedPipe(pipe);
-            CloseHandle(pipe);
-        }
-        pipe = match create_pipe(&name) {
-            Some(pipe) => pipe,
-            None => break,
-        };
+        let _ = write_line(pipe, &response);
+        unsafe { DisconnectNamedPipe(pipe) };
     }
 }
 
@@ -300,6 +311,7 @@ fn parse_request(line: &str) -> Option<Command> {
         "start" => Some(Command::Start),
         "stop" => Some(Command::Stop),
         "restart" => Some(Command::Restart),
+        "show" => Some(Command::Show),
         "quit" => Some(Command::Quit {
             keep_server: value
                 .get("keep_server")
@@ -324,6 +336,7 @@ pub fn status_response(app: &App) -> String {
         crate::state::ServerState::Starting => "starting",
         crate::state::ServerState::Running => "running",
         crate::state::ServerState::External => "external",
+        crate::state::ServerState::Unmanaged => "unmanaged",
         crate::state::ServerState::Restarting => "restarting",
         crate::state::ServerState::Failed => "failed",
     };
@@ -346,14 +359,50 @@ pub fn status_response(app: &App) -> String {
 }
 
 fn accept(pipe: HANDLE) -> bool {
-    let ok = unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) };
-    ok != 0 || unsafe { windows_sys::Win32::Foundation::GetLastError() } == ERROR_PIPE_CONNECTED
+    loop {
+        let ok = unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) };
+        if ok != 0 {
+            return true;
+        }
+        match unsafe { GetLastError() } {
+            ERROR_PIPE_CONNECTED => return true,
+            // The client connected and vanished before the handshake finished.
+            // Reuse the same instance instead of killing the control plane.
+            ERROR_NO_DATA => {
+                unsafe { DisconnectNamedPipe(pipe) };
+                continue;
+            }
+            _ => return false,
+        }
+    }
 }
 
 fn read_line(pipe: HANDLE) -> Option<String> {
     let mut data = Vec::new();
-    let mut chunk = [0u8; 512];
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
     loop {
+        let mut available = 0u32;
+        let ok = unsafe {
+            PeekNamedPipe(
+                pipe,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                &mut available,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            break;
+        }
+        if available == 0 {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(READ_POLL);
+            continue;
+        }
+        let mut chunk = [0u8; 512];
         let mut read = 0u32;
         let ok = unsafe {
             ReadFile(

@@ -2,7 +2,6 @@
 
 pub mod bridge;
 pub mod discover;
-pub mod left_running;
 pub mod semver;
 pub mod server;
 pub mod target;
