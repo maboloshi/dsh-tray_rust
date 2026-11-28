@@ -10,7 +10,7 @@
 - 打开**带登录令牌**的 Web UI，而不是会 401 的裸地址。
 - 兼容 dshvm：读它的版本注册表、跟随它的 `DSH_HOME`、发现它顺延后的端口。
 - 开机自启、单实例、主题跟随系统、中英文界面。
-- 两种退出语义：仅退出托盘（服务继续跑） / 退出并停止服务。
+- 两种退出语义：隐藏托盘（服务继续跑，进程留在后台） / 退出并停止服务。
 
 ## 2. 非目标（v1）
 
@@ -60,11 +60,12 @@ Stopped ──start()──> Starting { pid, deadline }
                         ├─ 进程退出 ─────────> Failed { reason }
                         └─ 超时 ─────────────> Failed { reason: Timeout }
 
-Stopped ──发现外部监听──> Running { owned: false, has_token: false }
-Running ──stop()──────> Stopping ──> Stopped
-Running ──进程消失────> Restarting（8s 窗口）
-Restarting ──发现新后端──> Running（重新认领）
-Restarting ──窗口超时────> Failed / Stopped（按 restart.on_exit）
+Stopped/Unmanaged/External ──发现 dsh + allow_external──> External（只读）
+Stopped/Unmanaged ──发现 dsh + allow_external=false──> Unmanaged（未接管，Open 仍可用）
+Running ──stop()──────> Stopped
+Running ──进程消失────> Restarting（8s 窗口，Job 保持打开）
+Restarting ──发现新后端──> Running（在原 Job 里重新认领）
+Restarting ──窗口超时────> Failed / Stopped（按 restart.on_exit，并清掉 Job 里遗留进程）
 ```
 
 规则：
@@ -72,14 +73,16 @@ Restarting ──窗口超时────> Failed / Stopped（按 restart.on_exi
 - 托盘自己发起的 stop/restart 会先置 `stop_requested`，其后的退出事件**不**触发自动拉起。
 - `restart.on_exit: on_crash`（默认）只在“未请求停止 + 非 0 退出 / 端口先消失”时生效。
 - 正常退出码 0 且没有接替进程 → `Stopped`，不自动拉起。
-- 启动超时默认 60s；超时后保留最后 20 行日志供查看。
-- 外部发现默认关闭（`dsh.allow_external: false`）：端口上已有别人启动的 dsh 时按端口冲突处理
-  （不认领、不后台轮询桥接），并提示开启该选项。但「打开 Web UI」依旧可用：点击时现场找 token
-  （桥接 → 令牌缓存 → 裸地址），只是不能对它启停/重启。
-- “仅退出托盘（服务继续运行）”会写一份不含令牌的 `pid + 启动时间 + 端口` 记录到
-  `%LOCALAPPDATA%\dsh-tray\left-running.json`；下次托盘把它收回管理（重新放进新 Job，
-  停止/重启恢复可用，token 取桥接或缓存），记录读取即删除，所以默认关闭外部接管也不影响
-  “服务继续运行”后再接手。
+- 启动超时默认 60s；超时后保留最后 40 行日志供查看。
+- 外部发现默认关闭（`dsh.allow_external: false`）：端口上已有别人启动的 dsh 时状态为
+  `Unmanaged`（不是失败），不后台轮询桥接；「打开 Web UI」点击时现场取 token
+  （桥接 → 令牌缓存 → 裸地址），只是不能对它启停/重启。开启 `allow_external` 后为
+  `External`（只读认领）。
+- 非 dsh 程序占用端口才是 `Failed`（端口冲突），并每 30s 重试一次指纹，避免服务启动中的
+  503/超时被永久误判。
+- **隐藏托盘（服务继续运行）**：移除图标，但托盘进程、Job、stdout/stderr 管道都保留；
+  再次启动 exe 会把图标显示回来。托盘进程若被强杀，Job 仍会收走 dsh。
+- 服务从不脱离托盘进程，因此不存在跨进程交接记录。
 
 ## 6. 模块划分
 
@@ -93,14 +96,13 @@ src/
   i18n.rs            zh-CN / en 文案
   icon.rs            GDI/DIB 直接绘制状态图标
   instance.rs        命名互斥
-  paths.rs           配置/日志/缓存路径，%NAME% 展开
+  paths.rs           配置/日志/缓存路径，%NAME% 展开，实例级状态目录
   dsh/
     mod.rs
     target.rs        解析 node.exe + bin.js + DSH_HOME
-    server.rs        子进程、Job、stdout 抓 URL、日志
+    server.rs        子进程、Job、stdout 抓 URL、运行中日志轮转
     versions.rs      dshvm 注册表读取（P2）
     discover.rs      端口枚举 + 401 指纹（P2）
-    left_running.rs  “仅退出托盘”留下的自有服务记录
     token.rs         DPAPI 缓存（P2）
     bridge.rs        桥接插件指针 + 管道（P2）
   win/
@@ -119,16 +121,22 @@ src/
 3. `node <bin.js> --profile <profile> --no-open --port <port>`，`CREATE_NO_WINDOW`，
    stdout/stderr 重定向；设置 dshvm 的 `DSH_HOME`。
 4. 创建 Job Object（`KILL_ON_JOB_CLOSE`），`AssignProcessToJobObject`。
-5. 读线程逐行落日志，解析 `dsh web: ` 行得到 token URL（只在内存 + DPAPI 缓存）。
+5. 读线程逐行落日志（运行中按 `logs.max_bytes` / `logs.keep` 轮转，token URL 脱敏），
+   解析 `dsh web: ` 行得到 token URL（只在内存 + DPAPI 缓存）。
 6. 端口就绪 / URL 出现后进入 Running。
 
 停止：
 
-- `TerminateJobObject` 结束整棵子树；等待句柄；关闭 Job；状态回 Stopped。
+- `TerminateJobObject` 结束整棵子树；`kill()` 作为 Job 分配失败时的兜底；等待句柄最多 5s
+  （绝不无限阻塞 UI 线程）；关闭 Job；状态回 Stopped。
 - 不做优雅信号：Windows 上没有可靠的跨进程 Ctrl+C 投递；DSH 会话按条落盘，重启可恢复。
   若实测发现丢数据，再设计“先空闲再停”的路径。
 
-重启：stop + start，并重新抓取 token。
+重启：stop + start，并重新抓取 token；自重启产生的接替进程在原 Job 里认领，窗口结束时
+仍未出现的，Job 会被清理掉，避免遗留子进程。
+
+隐藏托盘：只 `NIM_DELETE`，不 `DestroyWindow`、不关闭 Job/管道。这是「服务继续运行」的
+正确实现方式；否则托盘退出时关闭 stdout 读端，dsh 下一次写日志就会 EPIPE 退出。
 
 ## 8. 目标解析
 
@@ -136,20 +144,29 @@ src/
 
 1. `dsh.command`（显式 bin.js 路径）+ `dsh.node`；
 2. dshvm `current-bin.txt`，`DSH_HOME` 取 `active-data.txt`（若存在）；
-3. PATH 上 `dsh` 反推 `node_modules/@deepseek-ai/dsh/lib/bin.js`；
-4. npm 全局 / npx 缓存兜底。
+3. npm 全局安装（`%APPDATA%\npm\node_modules\@deepseek-ai\dsh\lib\bin.js`）；
+4. npx 缓存（`%LOCALAPPDATA%\npm-cache\_npx\*\node_modules\...`）。
 
-永远 spawn `node.exe + bin.js`，不走 `dsh.ps1` / `.cmd` shim。
+不按 PATH 上的 `dsh` 反推（避免误用 `.cmd`/`.ps1` shim）；总是 spawn
+`node.exe + bin.js`。
+
+`home + profile` 的**实际解析值**（不是原始配置）决定实例 key：
+单实例互斥、控制面管道、令牌缓存、日志目录都用同一个 key，所以 dshvm 的
+`active-data.txt` 变化会得到一套新的隔离状态。
 
 ## 9. 令牌获取（三条路）
 
 1. **stdout 抓取（v1 默认）**：托盘自己启动时最可靠。
-2. **DPAPI 缓存（v1）**：`%LOCALAPPDATA%\dsh-tray\session.bin`，
+2. **DPAPI 缓存（v1）**：`%LOCALAPPDATA%\dsh-tray\<instance-key>\session.bin`，
    保存 `{pid, process_start_time, port, url}`；托盘重启后校验 PID + 启动时间仍匹配则复用。
    服务重启即失效。
 3. **桥接插件（P2）**：插件在服务进程内 emit `webserver/entry-url`，由
    `authentication-token` 插件把 `BrowserAuth.authenticatedUrl(base)` 填回来，
    再经命名管道交给托盘；只写不含 token 的指针文件。
+
+周期性的桥接/缓存重试在后台线程执行，UI 线程不等待；用户主动 Open 外部实例时仍会现场
+查询一次（最多约 1s）。任何“已运行但还没有 token”的状态（Running/External，包括自重启
+认领的接替进程）都每 10s 后台重试一次，成功后刷新图标；外部实例不把 token 写进缓存。
 
 ## 10. 桥接插件契约（原型）
 
@@ -173,48 +190,56 @@ profile 由进程指纹（§3.8）保证。托盘校验：`v` 一致、PID 与�
 `dsh-tray-bridge-v1-<pid>`、应答 pid/port 一致、URL 为 loopback 且 `url_matches(port)`。
 任一不符即丢弃并回退 DPAPI 缓存。token 进程级生成、重启必换；托盘不落盘，实例变了就重问。
 
+桥接插件在服务就绪前每 250ms 询问一次，60s 后改为每 2s 持续重试（直到插件卸载），
+不会因为启动慢而永久保持 idle。
+
 桥接插件能力边界：只读、只回答 session、不执行命令、不联网、不落盘 token。
 
 ## 11. 托盘图标
 
-外圈 = 服务状态，中心点 = 是否有可用 token；每个 DPI 现画 16/20/24/32/40/48/64。
+外圈 = 服务状态，中心点 = 是否有可用 token；按当前 `SM_CXSMICON` 直接渲染像素。
 
 | 状态 | 外圈 | 中心 | Tooltip |
 |---|---|---|---|
 | 已停止 | 灰 `#9AA0A6` | 无 | `DSH 已停止 · 点击启动` |
-| 启动中 | 琥珀 `#E0A02C` | 呼吸点 | `正在启动… :3080` |
+| 启动中 | 琥珀 `#E0A02C` | 实心点 | `正在启动… :3080` |
 | 运行中（自有） | 绿 `#2EAE5E` | 实心 | `运行中 · 0.2.1-rc.2 · :3080 · 12m` |
-| 运行中（外部） | 蓝 `#1A73E8` | 空心 | `运行中（外部）· 无登录令牌` |
-| 重启中 | 琥珀 | 静态双箭头 | `正在重启…` |
+| 运行中（外部只读） | 蓝 `#1A73E8` | 空心 | `运行中（外部）· 无登录令牌` |
+| 运行中（外部未接管） | 蓝 `#1A73E8` | 空心 | `运行中（外部）· 未接管` |
+| 重启中 | 琥珀 | 实心点 | `正在重启…` |
 | 失败 | 红 `#D64A4A` | 叉 | `启动失败 · 查看日志` |
 
-Explorer 重启后响应 `TaskbarCreated` 重新注册；只有“启动中”用 2s 定时器做呼吸，其余静止。
+Explorer 重启后响应 `TaskbarCreated` 重新注册；图标按当前 `SM_CXSMICON` 现画。
+token 状态变化会立即刷新；uptime 每分钟刷新一次 tooltip。隐藏托盘时不保留图标，
+再次显示时强制重画。
 
 ## 12. 菜单
 
 ```
 DSH · 运行中 · web · 0.2.1-rc.2 · :3080     [禁用]
 打开 Web UI
-复制登录链接
 ────────
 启动 / 停止 / 重启
 查看日志 ▶  打开日志 / 打开所在目录
 ────────
 开机自启 ✓
 更多 ▶  打开 tray.yml / 打开 DSH 配置目录 / 关于
-退出 ▶  仅退出托盘 / 退出并停止服务
+退出 ▶  隐藏托盘（服务继续运行） / 退出并停止服务
 ```
 
 外部实例时“打开 Web UI”可用但会提示无令牌；启动/停止/重启三项置灰，
-并在菜单里补一行只读说明（状态行同时显示“外部实例（只读）”），避免看起来像坏了。
-这种只读认领需要 `dsh.allow_external: true`；默认关闭时外部 dsh 只表现为端口冲突，
-但「打开 Web UI」仍可用（点击时临时取 token，不常驻）。
+并在菜单里补一行只读说明，避免看起来像坏了。`External`（allow_external=true）与
+`Unmanaged`（false）都算只读，前者来自只读认领，后者只是检测到了未接管的 dsh。
+这两种状态都禁用「退出并停止服务」；「隐藏托盘」仍可把图标从托盘移除。
 
 ## 13. 控制面（已落地）
 
-`dsh-tray.exe status --json | open | start | stop | restart | quit [--keep-server]`，
+`dsh-tray.exe status --json | open | start | stop | restart | show | hide | quit [--keep-server]`，
 通过命名管道 `\\.\pipe\dsh-tray-v1-<hash>` 发 JSON Lines，一问一答。
+管道实例常驻复用，不每个请求销毁重建；客户端断开（`ERROR_NO_DATA`）只重置当前连接；
+读请求有 5s 超时，一个不说话的客户端不能卡死整个控制面。
 ACL 仅当前用户；不提供任意命令执行；`status` 不返回 token。
+`hide` 与 `quit --keep-server` 等价：只隐藏托盘，进程留在后台。
 
 ## 14. 配置 `tray.yml`
 
@@ -236,13 +261,17 @@ restart:
   window_ms: 8000
 ui:
   locale: ""           # 空 = 跟随系统
-  open_on_start: true
-  mode: browser        # browser（v1）；app_window 为 P2
+  open_on_start: true  # 启动服务后自动打开（含从 Starting 就绪的路径）
+  mode: browser        # 仅 browser；其它值会 warning
   dark_menu: auto      # auto | always | never
 logs:
-  max_bytes: 4194304
+  max_bytes: 4194304   # 运行中按此大小轮转
   keep: 3
 ```
+
+实例级状态（令牌缓存、日志）在 `%LOCALAPPDATA%\dsh-tray\<hash>\`，`<hash>` 由实际
+`DSH_HOME + profile` 的稳定 FNV-1a 哈希产生；`update.json` 是全局的。
+配置文件接受 UTF-8 BOM（记事本保存的 `tray.yml` 不会因此整份失效）。
 
 ## 15. 更新渠道（P2）
 
@@ -271,14 +300,23 @@ logs:
 
 ## 18. 风险
 
-- `dsh web:` 与 `--no-open` 是内部契约，可能变；解析失败时回退“打开裸地址 + 提示”。
+- `dsh web:` 与 `--no-open` 是内部契约，可能变；解析失败时回退“打开裸地址”，
+  托盘图标会显示“无登录令牌”。
 - 硬杀进程可能中断进行中的工具调用；先实测，必要时补“空闲检测”。
-- 同机多 dshvm isolated home：v1 以配置的 `DSH_HOME` 为准，按 `home + profile` 隔离互斥。
+- 同机多 dshvm isolated home：实例 key、令牌缓存、日志目录都按实际 `home + profile` 隔离。
 - 外部实例无 token 时只能依赖 30 天 cookie；文档必须写清楚。
+- 端口指纹的 401 响应可能被启动中的 503 或 700ms 超时误判；冲突/未接管状态按 pid 变化
+  或 30s 退避重试。
+- stdout/stderr 管道必须与托盘进程同寿命；「服务继续运行」用隐藏托盘实现，而不是让托盘
+  进程退出后把管道留给 dsh。
 
 ## 19. 测试
 
-- `settings` 解析：默认值、嵌套、引号、内联列表、注释。
-- `target`：dshvm 指针、PATH 反推、DSH_HOME 覆盖。
-- `server`：URL 行解析、端口顺延、退出码分类。
-- `icon`：像素绘制边界（16/32）无越界。
+- `settings` 解析：默认值、嵌套、引号、内联列表、注释、BOM、ui.mode warning。
+- `target`：profile 默认、dshvm 指针、DSH_HOME 覆盖。
+- `server`：URL 行解析、脱敏、端口顺延、运行中日志轮转、重启窗口判定。
+- `discover`：两种 bin.js 布局、`--profile web` / `--profile=web`、监听地址过滤、401 指纹。
+- `token` / `bridge`：DPAPI 绑定、指针/应答校验。
+- `paths`：实例级目录不共享。
+- `icon`：像素绘制边界（16/32）无越界、Unmanaged 状态。
+- 应用层状态迁移（隐藏托盘、open_on_start、token 重试）目前靠手工验证，后续可抽纯状态机测试。

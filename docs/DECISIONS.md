@@ -6,28 +6,31 @@
 |---|---|---|
 | D1 | 形态为 launcher：托盘是 dsh 的父进程 | 只有父进程才能在服务停止后可靠地重新启动它；sidecar 方案（插件拉起托盘）已被证明失效 |
 | D2 | 单 exe、原生 Win32、无 WebView、无 .NET / PowerShell | 对标 mihomo-tray-rs；托盘路径里不出现 pwsh |
-| D3 | 两种退出：仅退出托盘 / 退出并停止服务 | 默认 Job 带 `KILL_ON_JOB_CLOSE`；“仅退出”先清标志再关句柄 |
-| D4 | 服务进程放进 Job Object，支持收养旧后端 | 强杀托盘也不留孤儿 node；收养用 `AssignProcessToJobObject` |
+| D3 | 两种退出：隐藏托盘（进程与 Job 保留） / 退出并停止服务 | 默认 Job 带 `KILL_ON_JOB_CLOSE`；隐藏只删图标，不 `DestroyWindow`、不关管道。否则 dsh 下一次写 stdout/stderr 会 EPIPE 退出 |
+| D4 | 服务进程放进 Job Object，支持在 Job 内收养自重启接替者 | 强杀托盘也不留孤儿 node；重启窗口内 Job 句柄保持打开，窗口结束仍无接替者才 Terminate |
 | D5 | 进程指纹 = `bin.js` + 配置的 profile，不按 `dsh` 模糊匹配 | 避免误杀 `dsh-plugin-*`、编辑器、构建工具 |
 | D6 | 端口由托盘选，显式传 `--port`，占用顺延 | dshvm 会静默改口（3080→3081），写死端口必坏 |
 | D7 | 令牌只从三条路拿：stdout / DPAPI 缓存 / 桥接插件 | 不支持固定 token；伪造 cookie 属绕过鉴权，不做 |
 | D8 | 桥接插件用“命名管道 + 无 token 指针文件”，token 靠 `webserver/entry-url` emit 取得 | token 不落盘；`connection.authenticatedUrl` 不是服务，插件只能用 emit（D8 于 2026-11-28 按源码复核修正）；管道用 Node 默认 DACL（owner/SYSTEM/Admins） |
-| D9 | 外部实例只读认领，不默认接管退出 | 无 token 时只能依赖 30 天 cookie；要登录就“接管并重启” |
+| D9 | 外部实例只读认领，不默认接管退出 | 无 token 时只能依赖 30 天 cookie；要登录需先手动停止该实例，再由托盘启动 |
 | D10 | `restart.on_exit` 默认 `on_crash` | 托盘自己发起的停止/重启不触发自动拉起 |
-| D11 | 自重启窗口 8s，发现新后端就收养，不额外拉起 | 插件 spawn 新进程后旧进程退出时避免起第三个 |
+| D11 | 自重启窗口 8s，发现新后端就在原 Job 里收养，不额外拉起 | 窗口结束仍无接替者时清掉 Job 里遗留进程，避免孤儿 |
 | D12 | 应用窗口（Edge/Chrome `--app`）放 P2 | v1 默认浏览器；任务栏身份还需一整套 COM，收益低 |
-| D13 | 托盘图标即状态：外圈状态 + 中心点 token | 每 DPI 现画，不做位图缩放；Explorer 重启后重注册 |
+| D13 | 托盘图标即状态：外圈状态 + 中心点 token | 每 DPI 现画；token 变化立即刷新，uptime 每分钟刷新 tooltip；Explorer 重启后重注册 |
 | D14 | 更新渠道 `latest` 默认，支持 `next` / `newest` / `pinned` | `newest` 纳入 alpha 线，取最高 semver；只升不降 |
 | D15 | dsh 更新交给 dshvm：`install` → `use` → 重启 | `install` 不会自动切换；旧 slot 保留用于回退 |
 | D16 | profile 可配置，默认 `web`；仅支持 web-capable profile | 实例隔离按 `DSH_HOME + profile` |
 | D17 | 控制面只做本地命名管道 + CLI JSON | 不做本地 HTTP；不提供任意命令执行；status 不返回 token |
 | D18 | 不做会话列表 / 用量 / 通知（v1） | 会话是 zstd JSONL；需要时经桥接插件走稳定契约 |
-| D19 | 单实例互斥名带 `home + profile` 哈希 | 允许多套隔离环境各一个托盘 |
+| D19 | 单实例互斥名带 `home + profile` 哈希；令牌缓存/日志/控制面用同一 key | 允许隔离环境各一个托盘，且实例级状态文件不共享 |
 | D20 | 配置 `tray.yml`，exe 同目录优先，否则 `%APPDATA%\dsh-tray` | 便携；沿用 mihomo-tray 的极简 YAML 子集 |
 | D21 | 界面中英双语，跟随系统，可配置 | 菜单/提示/日志头；代码注释英文 |
 | D22 | 不请求管理员权限 | 与 dsh 同权限；提权只会放大 token 风险 |
-| D23 | 默认不接管外部 dsh：`dsh.allow_external` 默认 `false` | 托盘只托管自己启动的实例；关闭时按端口冲突处理、不后台轮询桥接，但「打开 Web UI」仍可用（点击时桥接 → 令牌缓存 → 裸地址），不能启停 |
-| D24 | “仅退出托盘”留下的服务用不含令牌的 `pid + 启动时间 + 端口` 记录重新接管 | 那是托盘自己启动的实例，重新放进新 Job 后停止/重启恢复可用，不受 `dsh.allow_external` 限制；记录读取即删除，不构成长期授权 |
+| D23 | 默认不接管外部 dsh：`dsh.allow_external` 默认 `false` | 关闭时状态为 `Unmanaged`（不是 Failed），不后台轮询桥接，但「打开 Web UI」仍可用（点击时桥接 → 令牌缓存 → 裸地址），不能启停 |
+| D24 | “隐藏托盘（服务继续运行）”只 `NIM_DELETE`，进程留在后台持有 Job 与管道 | 旧方案“退出进程 + 交接记录”会让 dsh 在下次写日志时 EPIPE；再次启动 exe 通过控制面 `show` 把图标显示回来 |
+| D25 | 实例 key 用固定 FNV-1a 计算实际 `home + profile` | `DefaultHasher` 不保证跨 Rust 版本稳定；key 要跨升级保持一致 |
+| D26 | 周期性的端口探测和桥接 token 重试移到后台线程，结果用 `WM_APP` 回投 | 3s 轮询/10s token 重试不再冻结托盘；用户主动 Open/Start 仍做一次性同步探测，`dshvm use` 仍在 UI 线程（后续继续异步化） |
+| D27 | 日志在运行中按 `logs.max_bytes`/`logs.keep` 轮转 | 只在启动时检查会让长跑服务日志无限增长 |
 
 ## 待办（尚未决策）
 

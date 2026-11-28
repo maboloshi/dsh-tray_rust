@@ -19,6 +19,10 @@
 外部实例指纹确认与日志监管、DPAPI 令牌缓存、dshvm 版本菜单与更新检查、控制面 CLI、
 桥接插件原型（外部/被收养实例也能拿到登录链接）。
 
+两种退出语义：**隐藏托盘（服务继续运行）** 会移除托盘图标，但托盘进程留在后台，
+继续持有 Job 和 stdout 管道（否则 dsh 下一次写日志会因 EPIPE 退出）；再次启动 exe
+会把图标显示回来。**退出并停止服务** 才会结束进程并停掉服务。
+
 尚未实现：应用窗口模式；桥接插件的分发与自动安装（当前要手动 `dsh plugin` 装）。
 详见 [docs/DESIGN.md](docs/DESIGN.md)。
 
@@ -50,11 +54,12 @@ ui:
 ```
 
 `dsh.allow_external` 默认 `false`：托盘只托管自己启动的 dsh。端口上已有别人启动的 dsh
-时不接管（按端口冲突提示，不后台轮询桥接），但「打开 Web UI」仍然可用——点击时先问桥接插件、
-再回退令牌缓存，都拿不到就打开裸地址，只是不能对它做启停/重启。
-例外是「仅退出托盘（服务继续运行）」留下的那个服务：托盘会写一份不含令牌的
-`pid + 启动时间 + 端口` 记录，下次启动把它**收回托盘管理**（重新放进 Job，可停止/重启；
-token 走桥接/缓存），记录读取即删除。
+时不接管，状态显示为「外部实例（未接管）」（不是启动失败），「打开 Web UI」仍然可用——
+点击时先问桥接插件、再回退令牌缓存，都拿不到就打开裸地址，只是不能对它做启停/重启。
+
+每个托盘实例的令牌缓存、日志目录按 `DSH home + profile` 的哈希隔离，位于
+`%LOCALAPPDATA%\dsh-tray\<hash>\`；多个 isolated home 各跑一个托盘时不会互相删缓存。
+日志在运行中按 `logs.max_bytes` / `logs.keep` 轮转，不再只在启动时检查一次。
 
 `dsh.command` / `dsh.node` / `dsh.home` 留空时自动发现：dshvm 的
 `current-bin.txt` / `active-data.txt` → npm 全局 → npx 缓存。
@@ -67,10 +72,14 @@ token 走桥接/缓存），记录读取即删除。
 dsh-tray.exe status          # state=… port=… version=… token=…
 dsh-tray.exe status --json
 dsh-tray.exe open | start | stop | restart
+dsh-tray.exe show | hide
 dsh-tray.exe quit [--keep-server]
 ```
 
-走本机命名管道 `\\.\pipe\dsh-tray-v1-<hash>`（`<hash>` 由 DSH home + profile 决定），
+`hide`（等价于 `quit --keep-server`）只移除托盘图标，进程留在后台托管服务；`quit`
+会结束托盘进程并停止服务。`show` 把图标显示回来（再次双击 exe 也会触发它）。
+
+走本机命名管道 `\\.\pipe\dsh-tray-v1-<hash>`（`<hash>` 由实际 DSH home + profile 决定），
 ACL 仅当前用户，一问一答 JSON Lines，`status` 不返回 token。
 托盘没在跑时打印一行错误并返回退出码 2。
 
@@ -89,7 +98,9 @@ dsh plugin --profile web add <本仓库的 bridge 目录>
 插件在服务进程内按官方路径 `webserver/entry-url` 取当前登录链接，写一份不含 token 的指针
 `%USERPROFILE%\dsh-tray\<pid>.json`，再用命名管道 `\\.\pipe\dsh-tray-bridge-v1-<pid>`
 回答 `{"v":1,"cmd":"session"}`。托盘发现外部实例时先问桥接，再回退 DPAPI 缓存；
-两者都拿不到就只给裸地址（靠 30 天 cookie）。契约见 [bridge/README.md](bridge/README.md)。
+两者都拿不到就只给裸地址（靠 30 天 cookie）。启动阶段桥接会每 250ms 询问一次，
+60 秒后改为每 2 秒一次并持续重试，不会因为服务启动慢而永久放弃。
+契约见 [bridge/README.md](bridge/README.md)。
 
 ## 文档
 
