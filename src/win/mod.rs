@@ -25,6 +25,7 @@ use crate::settings::DarkMenu;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_UPDATE_EVENT: u32 = WM_APP + 2;
+pub const WM_CONTROL: u32 = WM_APP + 3;
 const TRAY_ID: u32 = 1;
 
 /// The event a keyboard activation sends besides `NIN_SELECT`. `windows-sys`
@@ -112,6 +113,14 @@ pub fn remove_icon(hwnd: HWND) {
 pub fn post_update_event(hwnd: HWND) {
     unsafe {
         PostMessageW(hwnd, WM_UPDATE_EVENT, 0, 0);
+    }
+}
+
+/// A GUI-subsystem binary has no console until it borrows the parent's.
+pub fn attach_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
     }
 }
 
@@ -264,6 +273,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_UPDATE_EVENT => {
                 (*app).on_update_event();
+                0
+            }
+            WM_CONTROL => {
+                (*app).on_control();
                 0
             }
             WM_DESTROY => {

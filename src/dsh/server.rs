@@ -612,6 +612,10 @@ impl Server {
         self.port
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
     pub fn profile(&self) -> &str {
         &self.profile
     }

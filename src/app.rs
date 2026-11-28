@@ -11,6 +11,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GetSystemMetrics, SM_CXSMICON, SetTimer,
 };
 
+use crate::control::{self, Command as ControlCommand};
 use crate::dsh::discover::{self, Endpoint, OtherInstance, OtherReason};
 use crate::dsh::server::{self, Server};
 use crate::dsh::token;
@@ -57,10 +58,11 @@ pub struct App {
     pub update_checking: bool,
     pub update_installing: bool,
     update_events: Arc<Mutex<Option<UpdateEvent>>>,
+    control: Option<control::ControlServer>,
 }
 
-/// Mutex name scoped to "this DSH home + this profile".
-pub fn instance_name(settings: &Settings) -> String {
+/// Stable hash of the DSH home + profile, shared by the mutex and pipe name.
+pub fn instance_key(settings: &Settings) -> u64 {
     let home = match settings.dsh.home.trim() {
         "" => paths::dsh_home().display().to_string(),
         home => paths::expand(home),
@@ -68,7 +70,12 @@ pub fn instance_name(settings: &Settings) -> String {
     let mut hasher = DefaultHasher::new();
     home.hash(&mut hasher);
     settings.dsh.profile.hash(&mut hasher);
-    format!("Local\\dsh-tray-{:016x}", hasher.finish())
+    hasher.finish()
+}
+
+/// Mutex name scoped to "this DSH home + this profile".
+pub fn instance_name(settings: &Settings) -> String {
+    format!("Local\\dsh-tray-{:016x}", instance_key(settings))
 }
 
 pub fn run(
@@ -125,6 +132,7 @@ impl App {
             update_checking: false,
             update_installing: false,
             update_events: Arc::new(Mutex::new(None)),
+            control: None,
         }
     }
 
@@ -138,12 +146,16 @@ impl App {
             SetTimer(self.hwnd, TIMER_ID, 1000, None);
         }
         self.apply_theme();
+        match control::ControlServer::start(self.hwnd, &self.settings) {
+            Ok(server) => self.control = Some(server),
+            Err(error) => self.warnings.push(format!("control: {error}")),
+        }
         self.server.poll();
         self.refresh_icon(false);
         self.discover_external(false);
 
         if self.settings.dsh.auto_start && self.server.state() == ServerState::Stopped {
-            self.start_with_notice(false);
+            let _ = self.start_with_notice(false);
         }
         if self.settings.ui.open_on_start && self.server.state() == ServerState::Running {
             self.open_now();
@@ -188,12 +200,12 @@ impl App {
     }
 
     pub fn start(&mut self) {
-        self.start_with_notice(true);
+        let _ = self.start_with_notice(true);
     }
 
-    fn start_with_notice(&mut self, notify: bool) {
+    fn start_with_notice(&mut self, notify: bool) -> Result<(), String> {
         if self.server.state().is_active() {
-            return;
+            return Ok(());
         }
         self.rapid_restarts = 0;
         self.rapid_restart_since = None;
@@ -207,11 +219,10 @@ impl App {
                     let cached = token::load_for(&instance);
                     self.server.mark_external(&instance, cached);
                     self.refresh_icon(true);
-                    return;
+                    return Ok(());
                 }
                 Endpoint::Other(other) => {
-                    self.report_conflict(&other, notify);
-                    return;
+                    return Err(self.report_conflict(&other, notify));
                 }
             }
         }
@@ -221,10 +232,14 @@ impl App {
                 self.external_pid = None;
                 self.server = server;
                 self.refresh_icon(true);
+                Ok(())
             }
             Err(error) => {
                 self.port_blocked = false;
-                win::fatal(&error);
+                if notify {
+                    win::fatal(&error);
+                }
+                Err(error)
             }
         }
     }
@@ -354,7 +369,7 @@ impl App {
         }
     }
 
-    fn report_conflict(&mut self, other: &OtherInstance, notify: bool) {
+    fn report_conflict(&mut self, other: &OtherInstance, notify: bool) -> String {
         let strings = i18n::t(self.lang);
         let name = other
             .name
@@ -373,6 +388,7 @@ impl App {
         if notify {
             win::warning(&message);
         }
+        message
     }
 
     pub fn stop(&mut self) {
@@ -391,7 +407,7 @@ impl App {
         self.rapid_restarts = 0;
         self.rapid_restart_since = None;
         self.server.stop();
-        self.start_with_notice(true);
+        let _ = self.start_with_notice(true);
     }
 
     fn use_version(&mut self, index: usize) {
@@ -537,6 +553,64 @@ impl App {
                 update::upgrade_target(active.as_deref(), tags, self.settings.update.channel)
             })
         };
+    }
+
+    pub fn on_control(&mut self) {
+        let requests: Vec<_> = match self.control.as_ref() {
+            Some(server) => std::iter::from_fn(|| server.try_recv().ok()).collect(),
+            None => Vec::new(),
+        };
+        for request in requests {
+            let response = self.handle_control(request.command);
+            let _ = request.reply.send(response);
+        }
+    }
+
+    fn handle_control(&mut self, command: ControlCommand) -> String {
+        match command {
+            ControlCommand::Status => control::status_response(self),
+            ControlCommand::Open => {
+                match self.server.state() {
+                    ServerState::Running | ServerState::External => self.open_now(),
+                    _ => {
+                        self.pending_open = true;
+                        if let Err(error) = self.start_with_notice(false) {
+                            return control::error_response(&error);
+                        }
+                    }
+                }
+                control::ok_response()
+            }
+            ControlCommand::Start => match self.start_with_notice(false) {
+                Ok(()) => control::ok_response(),
+                Err(error) => control::error_response(&error),
+            },
+            ControlCommand::Stop => {
+                if self.server.state() == ServerState::External {
+                    return control::error_response("external instance is read-only");
+                }
+                self.stop();
+                control::ok_response()
+            }
+            ControlCommand::Restart => {
+                if self.server.state() == ServerState::External {
+                    return control::error_response("external instance is read-only");
+                }
+                if self.server.state().is_owned() {
+                    self.rapid_restarts = 0;
+                    self.rapid_restart_since = None;
+                    self.server.stop();
+                }
+                match self.start_with_notice(false) {
+                    Ok(()) => control::ok_response(),
+                    Err(error) => control::error_response(&error),
+                }
+            }
+            ControlCommand::Quit { keep_server } => {
+                self.quit(keep_server);
+                control::ok_response()
+            }
+        }
     }
 
     pub fn dispatch(&mut self, action: Action) {
