@@ -10,14 +10,15 @@
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | P0 | 骨架、单实例、托盘/菜单/状态图标、自启、两种退出、配置解析 | 已落地 |
-| P1 | 目标解析、Job、抓 token、动态端口、外部发现、重启策略 | 进行中 |
-| P2 | 版本菜单、更新渠道、桥接管道、控制面 CLI、应用窗口 | 待排 |
+| P1 | 目标解析、Job、抓 token、动态端口、外部发现、重启策略 | 已落地 |
+| P2 | 版本菜单、更新渠道、控制面 CLI（已落地）；桥接管道、应用窗口 | 进行中 |
 
 已实现：读取 `tray.yml`、单实例、托盘图标状态、启动/停止/重启 `dsh`、
-从 stdout 抓 `dsh web:` 登录链接、Job Object 归属、开机自启、两种退出语义、中英文界面。
+从 stdout 抓 `dsh web:` 登录链接、Job Object 归属、开机自启、两种退出语义、中英文界面、
+外部实例 401 指纹确认与日志监管、DPAPI 令牌缓存、dshvm 版本菜单与更新检查、控制面 CLI。
 
-尚未实现：外部实例的 401 指纹确认、dshvm 版本切换与更新检查、桥接插件、控制面 CLI、
-DPAPI 令牌缓存、应用窗口模式。详见 [docs/DESIGN.md](docs/DESIGN.md)。
+尚未实现：桥接插件（外部实例拿不到 token）、应用窗口模式。
+详见 [docs/DESIGN.md](docs/DESIGN.md)。
 
 ## 构建
 
@@ -45,6 +46,21 @@ ui:
 
 `dsh.command` / `dsh.node` / `dsh.home` 留空时自动发现：dshvm 的
 `current-bin.txt` / `active-data.txt` → npm 全局 → npx 缓存。
+
+## 控制面
+
+托盘在跑时可以直接从命令行驱动，不必点菜单：
+
+```powershell
+dsh-tray.exe status          # state=… port=… version=… token=…
+dsh-tray.exe status --json
+dsh-tray.exe open | start | stop | restart
+dsh-tray.exe quit [--keep-server]
+```
+
+走本机命名管道 `\\.\pipe\dsh-tray-v1-<hash>`（`<hash>` 由 DSH home + profile 决定），
+ACL 仅当前用户，一问一答 JSON Lines，`status` 不返回 token。
+托盘没在跑时打印一行错误并返回退出码 2。
 
 ## 文档
 

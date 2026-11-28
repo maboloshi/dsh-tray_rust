@@ -77,6 +77,7 @@ Restarting ──窗口超时────> Failed / Stopped（按 restart.on_exi
 src/
   main.rs            单实例、窗口与消息循环入口
   app.rs             托盘回调、菜单动作、状态刷新
+  control.rs         控制面命名管道 + CLI（JSON Lines）
   state.rs           ServerState / Status / 状态迁移
   settings.rs        tray.yml 极简 YAML 解析
   i18n.rs            zh-CN / en 文案
@@ -186,7 +187,7 @@ DSH · 运行中 · web · 0.2.1-rc.2 · :3080     [禁用]
 
 外部实例时“打开 Web UI”可用但会提示无令牌；“复制登录链接”置灰。
 
-## 13. 控制面（P2）
+## 13. 控制面（已落地）
 
 `dsh-tray.exe status --json | open | start | stop | restart | quit [--keep-server]`，
 通过命名管道 `\\.\pipe\dsh-tray-v1-<hash>` 发 JSON Lines，一问一答。
@@ -238,9 +239,10 @@ logs:
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| P0 | 骨架、单实例、托盘/菜单/图标状态、自启、两种退出、配置解析 | 本次落地 |
-| P1 | 目标解析、Job、stdout 抓 token、动态端口、外部发现、手动启停 | 新对话继续 |
-| P2 | 版本菜单、更新渠道、桥接管道、控制面 CLI、应用窗口 | 待排 |
+| P0 | 骨架、单实例、托盘/菜单/图标状态、自启、两种退出、配置解析 | 已落地 |
+| P1 | 目标解析、Job、stdout 抓 token、动态端口、外部发现、重启策略 | 已落地 |
+| P2 | 版本菜单、更新渠道、控制面 CLI | 已落地 |
+| P2 | 桥接管道、应用窗口 | 待排 |
 | P3 | 会话/用量/通知（经桥接插件） | 待排 |
 
 ## 18. 风险
