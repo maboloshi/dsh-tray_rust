@@ -6,7 +6,17 @@
 
 use std::path::PathBuf;
 
+use crate::i18n::Lang;
 use crate::paths;
+
+/// The commented default config, written when "Open tray.yml" runs before a
+/// file exists.
+pub fn sample_config(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Zh => include_str!("../assets/tray_Sample_zh.yml"),
+        Lang::En => include_str!("../assets/tray_Sample_en.yml"),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -329,7 +339,18 @@ fn parse_u64(value: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use crate::i18n::Lang;
+
     use super::*;
+
+    #[test]
+    fn the_bundled_samples_parse_to_the_defaults() {
+        for lang in [Lang::Zh, Lang::En] {
+            let (settings, warnings) = parse_str(sample_config(lang));
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(settings, Settings::default());
+        }
+    }
 
     #[test]
     fn defaults_are_web_on_3080() {

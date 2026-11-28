@@ -36,6 +36,8 @@ cargo test
 
 `tray.yml`：exe 同目录优先（必须非空），否则 `%APPDATA%\dsh-tray\tray.yml`。
 默认值见 [assets/tray_Sample_zh.yml](assets/tray_Sample_zh.yml)。
+菜单「更多 → 打开 tray.yml」在文件不存在时会先写一份带注释的默认配置再打开；
+`.yml` 没有真实关联（只挂着系统的「选取应用」）时用记事本打开。
 
 ```yaml
 dsh:

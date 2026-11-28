@@ -689,7 +689,7 @@ impl App {
     }
 
     fn open_now(&mut self) {
-        win::shell::open(&self.server.url());
+        let _ = win::shell::open(&self.server.url());
     }
 
     fn toggle_autostart(&mut self) {
@@ -703,26 +703,42 @@ impl App {
     fn open_log(&mut self) {
         let path = self.server.log_path().to_path_buf();
         if path.exists() {
-            win::shell::open(&path.display().to_string());
+            let _ = win::shell::open(&path.display().to_string());
         } else {
             self.open_log_folder();
         }
     }
 
     fn open_log_folder(&mut self) {
-        win::shell::open(&paths::log_dir().display().to_string());
+        let _ = win::shell::open(&paths::log_dir().display().to_string());
     }
 
     fn open_config(&mut self) {
-        if self.config_path.exists() {
-            win::shell::open(&self.config_path.display().to_string());
-        } else {
-            let parent = self
-                .config_path
-                .parent()
-                .map(PathBuf::from)
-                .unwrap_or_else(paths::appdata_dir);
-            win::shell::open(&parent.display().to_string());
+        let path = self.config_path.clone();
+        if !path.exists() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(error) = std::fs::write(&path, crate::settings::sample_config(self.lang)) {
+                let strings = i18n::t(self.lang);
+                win::warning(&format!(
+                    "{}\n\n{}\n{error}",
+                    strings.open_config_failed,
+                    path.display()
+                ));
+                return;
+            }
+        }
+        let target = path.display().to_string();
+        // A `.yml` extension often has no real handler (only the shell's
+        // "choose an app" picker), so open in Notepad rather than do nothing.
+        if win::shell::open_text(&target, "notepad.exe").is_err() {
+            let strings = i18n::t(self.lang);
+            win::warning(&format!(
+                "{}\n\n{}",
+                strings.open_config_failed,
+                path.display()
+            ));
         }
     }
 
@@ -731,7 +747,7 @@ impl App {
             "" => paths::dsh_home(),
             home => PathBuf::from(paths::expand(home)),
         };
-        win::shell::open(&home.display().to_string());
+        let _ = win::shell::open(&home.display().to_string());
     }
 
     fn about(&mut self) {
