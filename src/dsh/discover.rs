@@ -30,11 +30,17 @@ use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
 use crate::settings::Settings;
 
-/// The stable prefix of the body dsh returns for an unauthenticated request.
+/// The stable prefix of the body older dsh releases return for an
+/// unauthenticated request.
 pub const AUTH_BODY: &str = "dsh web authentication required";
+/// dsh 0.2.3 answers the same 401 with a sign-in page; this element is its
+/// stable marker.
+pub const AUTH_PAGE_MARKER: &str = "dsh-device-pairing";
 
 const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
 const HTTP_TIMEOUT_MS: i32 = 700;
+/// The sign-in page carries its marker well past the head of the document.
+const BODY_LIMIT: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DshInstance {
@@ -279,19 +285,22 @@ fn args_match(args: &[String], profile: &str) -> bool {
     selected == Some(profile)
 }
 
+/// dsh ships two layouts: npm's `@deepseek-ai/dsh/lib/bin.js` and dshvm's
+/// `<version>/apps/cli/lib/bin.js`. Both end in `lib/bin.js`.
 fn is_dsh_bin(argument: &str) -> bool {
-    let path = Path::new(argument);
-    let mut components = path.components().rev();
-    for expected in ["bin.js", "lib", "dsh", "@deepseek-ai"] {
-        let Some(component) = components.next() else {
-            return false;
-        };
-        let actual = component.as_os_str().to_string_lossy();
-        if !actual.eq_ignore_ascii_case(expected) {
-            return false;
-        }
-    }
-    true
+    let parts: Vec<String> = Path::new(argument)
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let ends_with = |expected: &[&str]| {
+        parts.len() >= expected.len()
+            && parts[parts.len() - expected.len()..]
+                .iter()
+                .zip(expected)
+                .all(|(actual, expected)| actual == expected)
+    };
+    ends_with(&["@deepseek-ai", "dsh", "lib", "bin.js"])
+        || ends_with(&["apps", "cli", "lib", "bin.js"])
 }
 
 fn split_command_line(command_line: &str) -> Option<Vec<String>> {
@@ -463,7 +472,7 @@ fn read_body(request: *mut c_void) -> String {
         if ok == 0 || available == 0 {
             break;
         }
-        let take = (available as usize).min(1024 - body.len());
+        let take = (available as usize).min(BODY_LIMIT - body.len());
         if take == 0 {
             break;
         }
@@ -487,7 +496,8 @@ fn read_body(request: *mut c_void) -> String {
 
 /// The body must start with the fixed dsh text; later versions may append.
 pub fn body_is_dsh(body: &str) -> bool {
-    body.trim_start().starts_with(AUTH_BODY)
+    let body = body.trim_start();
+    body.starts_with(AUTH_BODY) || body.contains(AUTH_PAGE_MARKER)
 }
 
 struct WinHttpHandle(*mut c_void);
@@ -561,6 +571,22 @@ mod tests {
     }
 
     #[test]
+    fn accepts_both_bin_js_layouts() {
+        assert!(is_dsh_bin(
+            r"C:\Users\x\node_modules\@deepseek-ai\dsh\lib\bin.js"
+        ));
+        assert!(is_dsh_bin(
+            r"C:\Users\x\.dsh-versions\dsh-0.2.3-alpha.1\apps\cli\lib\bin.js"
+        ));
+        assert!(is_dsh_bin("apps/cli/lib/bin.js"));
+        assert!(!is_dsh_bin(r"C:\tmp\bin.js"));
+        assert!(!is_dsh_bin(
+            r"C:\Users\x\.dsh-versions\dsh-0.2.3-alpha.1\apps\cli\lib\evil.js"
+        ));
+        assert!(!is_dsh_bin(r"C:\x\@deepseek-ai\dsh\lib\evil.js"));
+    }
+
+    #[test]
     fn rejects_other_profiles_and_programs() {
         assert!(!args_match(&args(&["node.exe", BIN, "tui"]), "web"));
         assert!(!args_match(
@@ -583,7 +609,11 @@ mod tests {
         assert!(body_is_dsh(
             "dsh web authentication required; reopen the URL printed by dsh web.\n"
         ));
+        assert!(body_is_dsh(
+            "<!doctype html><html><body><dsh-device-pairing></dsh-device-pairing></body></html>"
+        ));
         assert!(!body_is_dsh("Unauthorized"));
+        assert!(!body_is_dsh("<html><body>401</body></html>"));
         assert!(!body_is_dsh(""));
     }
 
