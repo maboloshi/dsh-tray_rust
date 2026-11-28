@@ -72,6 +72,10 @@ ACL 仅当前用户，一问一答 JSON Lines，`status` 不返回 token。
 dsh plugin --profile web add <本仓库的 bridge 目录>
 ```
 
+也可以用插件管理里 **Plugins → Add plugin** 指向同一个目录；包里带了
+`locale/{en,zh}.json`、`icon.svg`、`docs/DETAIL.md`，卡片能正常显示标题/描述/详情/图标。
+市场条目形态用 `github:<owner>/<repo>#path:/bridge`（市场支持 monorepo 子目录包）。
+
 插件在服务进程内按官方路径 `webserver/entry-url` 取当前登录链接，写一份不含 token 的指针
 `%USERPROFILE%\dsh-tray\<pid>.json`，再用命名管道 `\\.\pipe\dsh-tray-bridge-v1-<pid>`
 回答 `{"v":1,"cmd":"session"}`。托盘发现外部实例时先问桥接，再回退 DPAPI 缓存；

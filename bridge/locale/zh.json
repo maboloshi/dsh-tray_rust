@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DSH 托盘桥接",
+    "description": "把 dsh 的登录链接交给 dsh-tray 托盘，包括不是托盘启动的实例。",
+    "detail": "docs/DETAIL.md"
+  }
+}

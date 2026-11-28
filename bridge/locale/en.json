@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DSH tray bridge",
+    "description": "Gives the dsh-tray Windows tray the login link of a dsh service it did not start.",
+    "detail": "docs/DETAIL.md"
+  }
+}
