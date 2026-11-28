@@ -58,6 +58,11 @@ plugin is composed into the profile.
   the plugin sets no custom security descriptor.
 - The token changes whenever the service restarts, so a consumer must ask again
   after a restart instead of caching it.
+- The bridge never gives up waiting for a startup. It polls every 250 ms while
+  the service starts (for the first 60 s), then keeps retrying every 2 s for as
+  long as the plugin stays loaded, so a web server or token plugin that becomes
+  ready late is still picked up. The retry timers are unref'd, so they never
+  keep the process alive.
 - Useless without dsh-tray: nothing else reads the pointer or the pipe.
 
 ## 中文说明
@@ -66,4 +71,5 @@ plugin is composed into the profile.
 token 的登录链接**。它在服务进程内通过官方路径 `webserver/entry-url` 取当前令牌，
 写一份不含 token 的指针文件，再用命名管道只回答 `{"v":1,"cmd":"session"}`。
 只在 Windows 上工作；不执行任何命令、不联网、不把 token 落盘；服务重启后 token 会变，
-取用方必须重新询问。离开 dsh-tray 它没有任何用处。
+取用方必须重新询问。等待启动不会永久放弃：前 60 秒每 250 ms 轮询一次，之后每 2 s
+重试一次，直到插件卸载为止。离开 dsh-tray 它没有任何用处。

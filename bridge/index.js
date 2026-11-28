@@ -19,8 +19,11 @@ export const name = 'dsh-tray-bridge'
 export const inject = ['webServer', 'webApp']
 
 const PROTOCOL = 1
-const POLL_MS = 250
-const POLL_ATTEMPTS = 240
+// Poll quickly while the service starts, then keep retrying slowly forever:
+// the web server or the token plugin may become ready well after startup.
+const POLL_FAST_MS = 250
+const POLL_FAST_ATTEMPTS = 240
+const POLL_SLOW_MS = 2000
 const REQUEST_LIMIT = 4096
 const REQUEST_TIMEOUT_MS = 5000
 
@@ -49,9 +52,14 @@ function alive(pid) {
   }
 }
 
-export function apply(ctx) {
+/**
+ * `options` only overrides poll timings; the host passes no options, so the
+ * defaults above are production behavior. Tests use it to reach the slow
+ * phase quickly.
+ */
+export function apply(ctx, options = {}) {
   try {
-    const bridge = new Bridge(ctx)
+    const bridge = new Bridge(ctx, options)
     ctx.effect(() => () => bridge.close())
     bridge.start()
   } catch (error) {
@@ -60,7 +68,7 @@ export function apply(ctx) {
 }
 
 class Bridge {
-  constructor(ctx) {
+  constructor(ctx, options = {}) {
     this.ctx = ctx
     this.pid = process.pid
     this.pointer = pointerPath(this.pid)
@@ -70,6 +78,10 @@ class Bridge {
     this.server = undefined
     this.timer = undefined
     this.closed = false
+    this.fastMs = options.pollFastMs ?? POLL_FAST_MS
+    this.fastAttempts = options.pollFastAttempts ?? POLL_FAST_ATTEMPTS
+    this.slowMs = options.pollSlowMs ?? POLL_SLOW_MS
+    this.slowAnnounced = false
   }
 
   start() {
@@ -84,11 +96,20 @@ class Bridge {
     if (this.tryServe()) {
       return
     }
-    if (attempt >= POLL_ATTEMPTS) {
-      process.stderr.write('[dsh-tray-bridge] no login token available; bridge stays idle\n')
-      return
+    let delay
+    if (attempt < this.fastAttempts) {
+      delay = this.fastMs
+    } else {
+      delay = this.slowMs
+      if (!this.slowAnnounced) {
+        this.slowAnnounced = true
+        process.stderr.write(
+          `[dsh-tray-bridge] no login token available yet; ` +
+            `retrying every ${this.slowMs}ms until the plugin unloads\n`,
+        )
+      }
     }
-    this.timer = setTimeout(() => this.poll(attempt + 1), POLL_MS)
+    this.timer = setTimeout(() => this.poll(attempt + 1), delay)
     this.timer.unref?.()
   }
 

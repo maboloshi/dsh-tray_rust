@@ -15,12 +15,14 @@ const TOKEN = 'test-token-0123456789'
 /** A host context that behaves like the parts the bridge depends on. */
 function mockContext({ listening = true, withToken = true } = {}) {
   const disposers = []
+  const state = { withToken, attempts: 0 }
   const context = {
     webServer: { port: listening ? 39_876 : undefined },
     webApp: { getAdvertisedUrl: () => 'http://127.0.0.1:39876' },
     emit(_service, event, base, entries) {
       assert.equal(event, 'webserver/entry-url')
-      if (withToken) {
+      state.attempts += 1
+      if (state.withToken) {
         entries.push({ label: 'dsh web', url: `${base}/?token=${TOKEN}`, open: true })
       }
     },
@@ -30,7 +32,7 @@ function mockContext({ listening = true, withToken = true } = {}) {
       return dispose
     },
   }
-  return { context, disposers }
+  return { context, disposers, state }
 }
 
 function waitFor(check, timeoutMs = 5000) {
@@ -141,6 +143,30 @@ test('waits for the listener before serving', async () => {
   const response = await ask(JSON.stringify({ v: 1, cmd: 'session' }))
   assert.equal(response.port, 39_877)
   assert.equal(response.ok, true)
+
+  for (const dispose of disposers) {
+    await dispose()
+  }
+})
+
+test('keeps retrying slowly after the fast phase instead of giving up', async () => {
+  const { context, disposers, state } = mockContext({ withToken: false })
+  apply(context, { pollFastMs: 5, pollFastAttempts: 2, pollSlowMs: 20 })
+
+  // Past the fast phase and several slow retries in; the old bridge gave up
+  // here and stayed idle for the rest of its life.
+  await waitFor(() => state.attempts > 2, 2000)
+  assert.ok(state.attempts > 2, 'polling continued past the fast attempts')
+  assert.equal(existsSync(pointerPath()), false, 'still idle while no token exists')
+
+  state.withToken = true
+  const pointer = await waitFor(() => existsSync(pointerPath()) ? pointerPath() : undefined)
+  assert.ok(pointer, 'the slow retry serves once the token appears')
+
+  const response = await ask(JSON.stringify({ v: 1, cmd: 'session' }))
+  assert.equal(response.ok, true)
+  assert.equal(response.port, 39_876)
+  assert.equal(response.url, `http://127.0.0.1:39876/?token=${TOKEN}`)
 
   for (const dispose of disposers) {
     await dispose()

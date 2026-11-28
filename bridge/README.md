@@ -3,7 +3,8 @@
 Host half of the [dsh-tray](../../README.md) token bridge. It runs inside the
 DSH web service process, asks the host for the current login URL, and answers
 that URL over a local named pipe. The token is never written to disk: the
-pointer file only carries `pid`, `pipe`, `port`, `profile` and `home`.
+pointer file only carries `pid`, `pipe`, `port`, `startedAt` (no profile/home,
+which can go stale in the inherited environment).
 
 ## Install (prototype)
 
@@ -19,7 +20,7 @@ The package declares `dsh.bundle.patch`, so `dsh plugin` adds it to
 ```
 pointer  %USERPROFILE%\dsh-tray\<pid>.json
   {"v":1,"pid":1234,"pipe":"dsh-tray-bridge-v1-1234","port":3080,
-   "profile":"web","home":"C:\\Users\\x\\.dsh","startedAt":"..."}
+   "startedAt":"..."}
 
 pipe     \\.\pipe\dsh-tray-bridge-v1-<pid>
 request  {"v":1,"cmd":"session"}
@@ -30,7 +31,9 @@ response {"v":1,"ok":true,"pid":1234,"port":3080,"url":"http://127.0.0.1:3080/?t
 
 The pipe answers `session` only; it executes no commands, opens no network
 connection and logs no URL. Node creates it with the default named-pipe DACL
-(owner, `SYSTEM`, Administrators).
+(owner, `SYSTEM`, Administrators). Before the service is ready it retries every
+250 ms for the first minute, then every 2 s until the plugin unloads; it never
+gives up while the process lives.
 
 ## Tests
 
