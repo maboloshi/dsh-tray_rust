@@ -6,7 +6,7 @@
 |---|---|---|
 | D1 | 形态为 launcher：托盘是 dsh 的父进程 | 只有父进程才能在服务停止后可靠地重新启动它；sidecar 方案（插件拉起托盘）已被证明失效 |
 | D2 | 单 exe、原生 Win32、无 WebView、无 .NET / PowerShell | 对标 mihomo-tray-rs；托盘路径里不出现 pwsh |
-| D3 | 两种退出：隐藏托盘（进程与 Job 保留） / 退出并停止服务 | 默认 Job 带 `KILL_ON_JOB_CLOSE`；隐藏只删图标，不 `DestroyWindow`、不关管道。否则 dsh 下一次写 stdout/stderr 会 EPIPE 退出 |
+| D3 | 退出菜单按状态生成：自有服务「隐藏托盘（进程与 Job 保留）」+「退出并停止服务」；外部/未接管「退出（不停止外部服务）」；已停止/失败「退出」 | 默认 Job 带 `KILL_ON_JOB_CLOSE`；隐藏只删图标，不 `DestroyWindow`、不关管道。否则 dsh 下一次写 stdout/stderr 会 EPIPE 退出 |
 | D4 | 服务进程放进 Job Object，支持在 Job 内收养自重启接替者 | 强杀托盘也不留孤儿 node；重启窗口内 Job 句柄保持打开，窗口结束仍无接替者才 Terminate |
 | D5 | 进程指纹 = `bin.js` + 配置的 profile，不按 `dsh` 模糊匹配 | 避免误杀 `dsh-plugin-*`、编辑器、构建工具 |
 | D6 | 端口由托盘选，显式传 `--port`，占用顺延 | dshvm 会静默改口（3080→3081），写死端口必坏 |
@@ -31,6 +31,7 @@
 | D25 | 实例 key 用固定 FNV-1a 计算实际 `home + profile` | `DefaultHasher` 不保证跨 Rust 版本稳定；key 要跨升级保持一致 |
 | D26 | 周期性的端口探测和桥接 token 重试移到后台线程，结果用 `WM_APP` 回投 | 3s 轮询/10s token 重试不再冻结托盘；用户主动 Open/Start 仍做一次性同步探测，`dshvm use` 仍在 UI 线程（后续继续异步化） |
 | D27 | 日志在运行中按 `logs.max_bytes`/`logs.keep` 轮转 | 只在启动时检查会让长跑服务日志无限增长 |
+| D28 | 隐藏托盘只用于托管自有服务；只读状态（`External`/`Unmanaged`）下退出即退出，且退出路径不调用 `Server::stop()` | “隐藏”的唯一理由是保住 Job 与 stdout 管道（D3/D24），只读状态两者都不存在；让图标消失但进程留下只会得到一个永久失联的进程 |
 
 ## 待办（尚未决策）
 
