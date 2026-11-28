@@ -25,6 +25,7 @@ pub enum Action {
     InstallUpdate,
     About,
     QuitKeep,
+    QuitDetach,
     QuitStop,
 }
 
@@ -148,15 +149,29 @@ impl Menu {
         menu.item(more, strings.about, Action::About, true);
 
         let exit = menu.submenu(strings.exit_menu);
-        menu.item(exit, strings.exit_keep, Action::QuitKeep, state.is_active());
-        // The tray never terminates a service it does not own (D9); offering
-        // "exit and stop" there would be a lie.
-        menu.item(
-            exit,
-            strings.exit_stop,
-            Action::QuitStop,
-            can_stop_on_exit(state),
-        );
+        let plan = exit_plan(state);
+        if plan.hide {
+            menu.item(exit, strings.exit_keep, Action::QuitKeep, true);
+        }
+        if plan.detach {
+            menu.item(exit, strings.exit_detach, Action::QuitDetach, true);
+        }
+        if plan.stop {
+            // No service is running in the Stopped/Failed case, so "exit and
+            // stop" would be half a lie; offer a plain "Exit" there.
+            let label = if plan.hide {
+                strings.exit_stop
+            } else {
+                strings.exit_plain
+            };
+            menu.item(exit, label, Action::QuitStop, true);
+        }
+        if plan.hide {
+            // Hiding removes the icon, so say how to get it back next to the
+            // action itself: a balloon would die together with the icon.
+            menu.separator_at(exit);
+            menu.disabled_at(exit, strings.exit_keep_hint);
+        }
 
         Some(menu)
     }
@@ -265,14 +280,43 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// "Exit and stop service" is honest only when the tray owns the running
-/// service or owns nothing at all. External and unmanaged instances outlive the
-/// tray.
-fn can_stop_on_exit(state: crate::state::ServerState) -> bool {
-    !matches!(
-        state,
-        crate::state::ServerState::External | crate::state::ServerState::Unmanaged
-    )
+/// What the Exit submenu may offer in the current state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExitPlan {
+    /// "Hide tray (keep service)": keep the process, its Job and the stdio
+    /// pipes alive for a service the tray started.
+    hide: bool,
+    /// "Exit (leave external service running)": drop the icon and kill only
+    /// this process, because a read-only instance needs nothing kept alive.
+    detach: bool,
+    /// "Exit and stop service" / plain "Exit".
+    stop: bool,
+}
+
+/// Hiding is the only way to let the service outlive the UI (D3/D24), so it is
+/// offered exactly while the tray owns a live child. An external or unmanaged
+/// dsh has no Job and no pipe of ours; there the honest action is to exit, not
+/// to leave an invisible process behind (D28). Nothing to stop in Stopped/Failed.
+fn exit_plan(state: crate::state::ServerState) -> ExitPlan {
+    if state.is_owned() {
+        ExitPlan {
+            hide: true,
+            detach: false,
+            stop: true,
+        }
+    } else if state.is_active() {
+        ExitPlan {
+            hide: false,
+            detach: true,
+            stop: false,
+        }
+    } else {
+        ExitPlan {
+            hide: false,
+            detach: false,
+            stop: true,
+        }
+    }
 }
 
 /// Menu width budget for one explanation row, in columns of the menu font.
@@ -314,12 +358,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exit_and_stop_is_offered_only_for_a_service_the_tray_can_stop() {
-        assert!(can_stop_on_exit(ServerState::Running));
-        assert!(can_stop_on_exit(ServerState::Failed));
-        assert!(can_stop_on_exit(ServerState::Stopped));
-        assert!(!can_stop_on_exit(ServerState::External));
-        assert!(!can_stop_on_exit(ServerState::Unmanaged));
+    fn the_exit_submenu_offers_only_actions_the_state_allows() {
+        let owned = exit_plan(ServerState::Running);
+        assert!(owned.hide && owned.stop && !owned.detach);
+        assert_eq!(exit_plan(ServerState::Starting), owned);
+        assert_eq!(exit_plan(ServerState::Restarting), owned);
+
+        let external = exit_plan(ServerState::External);
+        assert!(external.detach && !external.hide && !external.stop);
+        assert_eq!(exit_plan(ServerState::Unmanaged), external);
+
+        let idle = exit_plan(ServerState::Stopped);
+        assert!(idle.stop && !idle.hide && !idle.detach);
+        assert_eq!(exit_plan(ServerState::Failed), idle);
     }
 
     #[test]

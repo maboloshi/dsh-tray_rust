@@ -251,8 +251,11 @@ impl App {
             // The icon itself is cached; this refreshes the uptime tooltip.
             self.refresh_icon(false);
         }
-        if self.hidden && !after.is_active() {
-            // Keep the tray out of sight only while there is a service to keep.
+        if self.hidden && !after.is_owned() {
+            // Keep the tray out of sight only while it still owns the service
+            // it is keeping alive. A hidden tray whose service turned external
+            // (or went away) has nothing left to keep and must not stay
+            // unreachable (D28).
             self.show_tray();
         }
         if !self.icon_registered && !self.hidden {
@@ -298,7 +301,8 @@ impl App {
 
     /// "Hide tray (keep service)": the UI goes away but the process, the Job and
     /// the stdout pipes stay alive. This is what keeps the service from dying of
-    /// EPIPE on its next log line.
+    /// EPIPE on its next log line. Only valid while the tray owns that service:
+    /// an external instance has no Job or pipe of ours to keep (D28).
     fn hide_tray(&mut self) {
         if self.hidden {
             return;
@@ -990,11 +994,28 @@ impl App {
                     Err(error) => control::error_response(&error),
                 }
             }
-            ControlCommand::Quit { keep_server } => {
-                if keep_server && !self.server.state().is_active() {
+            ControlCommand::Quit { keep_server: true } => {
+                let state = self.server.state();
+                if !state.is_active() {
                     return control::error_response("no running service to keep");
                 }
-                self.quit(keep_server);
+                if !state.is_owned() {
+                    // Nothing to keep alive and nothing to hide (D28); exiting
+                    // is `quit`, which leaves the external service alone.
+                    return control::error_response(i18n::t(self.lang).hide_unavailable);
+                }
+                self.hide_tray();
+                control::ok_response()
+            }
+            ControlCommand::Quit { keep_server: false } => {
+                // An external instance is not the tray's to stop (D9): only the
+                // tray process goes away, and `exit_keep_service` does not call
+                // `Server::stop()`.
+                if self.server.state().is_owned() {
+                    self.exit_and_stop();
+                } else {
+                    self.exit_keep_service();
+                }
                 control::ok_response()
             }
         }
@@ -1015,8 +1036,9 @@ impl App {
             Action::CheckUpdate => self.check_update(),
             Action::InstallUpdate => self.install_update(),
             Action::About => self.about(),
-            Action::QuitKeep => self.quit(true),
-            Action::QuitStop => self.quit(false),
+            Action::QuitKeep => self.hide_tray(),
+            Action::QuitDetach => self.exit_keep_service(),
+            Action::QuitStop => self.exit_and_stop(),
         }
     }
 
@@ -1129,12 +1151,24 @@ impl App {
         win::about(self.hwnd, &text);
     }
 
-    fn quit(&mut self, keep_server: bool) {
-        if keep_server && self.server.state().is_active() {
-            self.hide_tray();
-            return;
+    /// Exit the tray without touching a service it does not own. Only valid in
+    /// read-only states: closing a kill-on-close Job would take the service
+    /// down with the tray, so an owned child must go through `exit_and_stop`.
+    fn exit_keep_service(&mut self) {
+        debug_assert!(
+            !self.server.state().is_owned(),
+            "exit_keep_service() with an owned service"
+        );
+        self.server.release_for_exit();
+        unsafe { DestroyWindow(self.hwnd) };
+    }
+
+    /// Exit the tray and stop the service it owns. Never reached for an
+    /// external instance: `Server::stop()` would terminate it (D9).
+    fn exit_and_stop(&mut self) {
+        if self.server.state().is_owned() {
+            self.server.stop();
         }
-        self.server.stop();
         unsafe { DestroyWindow(self.hwnd) };
     }
 

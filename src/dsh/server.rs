@@ -611,6 +611,28 @@ impl Server {
         self.stop_requested = false;
     }
 
+    /// Let go of everything the tray holds on a service it does not own, without
+    /// terminating it. Only for read-only states: the Job is kill-on-close, so
+    /// a live Job is stripped of that limit before the handle is closed instead
+    /// of taking the service down with the tray (D28).
+    pub fn release_for_exit(&mut self) {
+        self.close_adopted();
+        if !self.job.is_null() {
+            unsafe {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = 0;
+                SetInformationJobObject(
+                    self.job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                CloseHandle(self.job);
+            }
+            self.job = std::ptr::null_mut();
+        }
+    }
+
     pub fn mark_external(
         &mut self,
         instance: &crate::dsh::discover::DshInstance,
