@@ -12,6 +12,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::control::{self, Command as ControlCommand};
+use crate::dsh::bridge;
 use crate::dsh::discover::{self, Endpoint, OtherInstance, OtherReason};
 use crate::dsh::server::{self, Server};
 use crate::dsh::token;
@@ -26,6 +27,8 @@ use crate::win::menu::{self, Action};
 
 const TIMER_ID: usize = 1;
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(3);
+/// How often to retry the bridge while an adopted instance has no token.
+const BRIDGE_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 enum UpdateEvent {
     Checked(Result<update::CachedTags, String>),
@@ -49,6 +52,7 @@ pub struct App {
     last_discovery: Instant,
     port_blocked: bool,
     external_pid: Option<u32>,
+    bridge_retry: Option<Instant>,
     rapid_restarts: u32,
     rapid_restart_since: Option<Instant>,
     pub dshvm: Option<versions::Dshvm>,
@@ -123,6 +127,7 @@ impl App {
             last_discovery: Instant::now(),
             port_blocked: false,
             external_pid: None,
+            bridge_retry: None,
             rapid_restarts: 0,
             rapid_restart_since: None,
             dshvm,
@@ -182,6 +187,42 @@ impl App {
             self.rapid_restart_since = None;
         }
         self.maybe_discover();
+        self.retry_bridge();
+    }
+
+    /// Token for an instance the tray did not start: bridge first, cache second.
+    /// The bridge is the only holder of a live token, so a restarted service
+    /// gets a fresh one; the DPAPI cache covers a restarted tray.
+    fn adopt_token(&self, instance: &discover::DshInstance) -> Option<String> {
+        bridge::session_url(instance).or_else(|| token::load_for(instance))
+    }
+
+    /// An adopted service usually starts before the tray can see it, so the
+    /// bridge may answer only a few seconds later.
+    fn retry_bridge(&mut self) {
+        if self.server.state() != ServerState::External || self.server.has_token() {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .bridge_retry
+            .is_some_and(|last| now.duration_since(last) < BRIDGE_RETRY_INTERVAL)
+        {
+            return;
+        }
+        self.bridge_retry = Some(now);
+        let Some(pid) = self.external_pid else {
+            return;
+        };
+        let instance = discover::DshInstance {
+            pid,
+            port: self.server.port(),
+            created: discover::process_created(pid),
+        };
+        if let Some(url) = bridge::session_url(&instance) {
+            self.server.mark_external(&instance, Some(url));
+            self.refresh_icon(true);
+        }
     }
 
     pub fn open_ui(&mut self) {
@@ -216,8 +257,8 @@ impl App {
                 Endpoint::Dsh(instance) => {
                     self.port_blocked = false;
                     self.external_pid = Some(instance.pid);
-                    let cached = token::load_for(&instance);
-                    self.server.mark_external(&instance, cached);
+                    let url = self.adopt_token(&instance);
+                    self.server.mark_external(&instance, url);
                     self.refresh_icon(true);
                     return Ok(());
                 }
@@ -265,8 +306,8 @@ impl App {
         if server::port_open(preferred) {
             let replaced = discover::inspect_profile(self.server.profile(), preferred);
             if let Endpoint::Dsh(instance) = replaced {
-                let cached = token::load_for(&instance);
-                self.server.mark_external(&instance, cached);
+                let url = self.adopt_token(&instance);
+                self.server.mark_external(&instance, url);
                 self.refresh_icon(true);
                 return;
             }
@@ -356,8 +397,8 @@ impl App {
                 if self.server.state() != ServerState::External
                     || self.server.port() != instance.port
                 {
-                    let cached = token::load_for(&instance);
-                    self.server.mark_external(&instance, cached);
+                    let url = self.adopt_token(&instance);
+                    self.server.mark_external(&instance, url);
                     self.refresh_icon(true);
                 }
             }

@@ -1,5 +1,6 @@
 //! dsh-specific logic: target discovery, port fingerprinting and child ownership.
 
+pub mod bridge;
 pub mod discover;
 pub mod semver;
 pub mod server;

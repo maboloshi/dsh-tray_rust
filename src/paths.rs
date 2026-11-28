@@ -28,11 +28,14 @@ pub fn log_dir() -> PathBuf {
     local_dir().join("logs")
 }
 
-pub fn dsh_home() -> PathBuf {
+pub fn user_home() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .unwrap_or_default()
-        .join(".dsh")
+}
+
+pub fn dsh_home() -> PathBuf {
+    user_home().join(".dsh")
 }
 
 pub fn dshvm_home() -> PathBuf {
