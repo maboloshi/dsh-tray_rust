@@ -1,0 +1,4 @@
+# dsh-tray bridge: serves the process login token over a local named pipe.
+- insert:
+    - id: dsh-tray-bridge
+      name: dsh-tray-bridge
