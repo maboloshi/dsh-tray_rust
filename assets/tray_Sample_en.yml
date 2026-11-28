@@ -13,6 +13,9 @@ dsh:
   home: ""
   args: []
   auto_start: true
+  # Accept (adopt read-only) a dsh on this port that the tray did not start;
+  # off treats it as a port conflict
+  allow_external: false
   start_timeout_ms: 60000
 
 restart:

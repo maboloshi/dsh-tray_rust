@@ -616,6 +616,11 @@ impl Server {
         self.pid
     }
 
+    /// Process creation time, the other half of "this is the same process".
+    pub fn created(&self) -> Option<u64> {
+        self.created
+    }
+
     pub fn profile(&self) -> &str {
         &self.profile
     }

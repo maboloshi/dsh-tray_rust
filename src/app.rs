@@ -14,6 +14,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::control::{self, Command as ControlCommand};
 use crate::dsh::bridge;
 use crate::dsh::discover::{self, Endpoint, OtherInstance, OtherReason};
+use crate::dsh::left_running;
 use crate::dsh::server::{self, Server};
 use crate::dsh::token;
 use crate::dsh::{update, versions};
@@ -225,6 +226,28 @@ impl App {
         }
     }
 
+    /// Adopt a dsh the tray did not start. Opt-in: with `dsh.allow_external`
+    /// off, a foreign instance is reported as a taken port instead, so the
+    /// bridge and the token cache are never consulted without consent. The one
+    /// exception is the service this tray left running on "exit tray".
+    fn adopt_external(
+        &mut self,
+        instance: &discover::DshInstance,
+        notify: bool,
+    ) -> Result<(), String> {
+        let left_by_us = left_running::take().is_some_and(|left| left.matches(instance));
+        if !self.settings.dsh.allow_external && !left_by_us {
+            let message = i18n::external_not_allowed(self.lang, instance.port, instance.pid);
+            return Err(self.report_port_taken(message, notify));
+        }
+        self.port_blocked = false;
+        self.external_pid = Some(instance.pid);
+        let url = self.adopt_token(instance);
+        self.server.mark_external(instance, url);
+        self.refresh_icon(true);
+        Ok(())
+    }
+
     pub fn open_ui(&mut self) {
         match self.server.state() {
             ServerState::Running => self.open_now(),
@@ -234,7 +257,11 @@ impl App {
             }
             ServerState::Stopped | ServerState::Failed => {
                 self.pending_open = true;
-                self.start();
+                // A blocked port must not leave a pending open that fires the
+                // next time some later start succeeds.
+                if self.start_with_notice(true).is_err() {
+                    self.pending_open = false;
+                }
             }
             _ => self.pending_open = true,
         }
@@ -255,11 +282,7 @@ impl App {
             match discover::inspect(&self.settings, self.settings.dsh.port) {
                 Endpoint::Free => {}
                 Endpoint::Dsh(instance) => {
-                    self.port_blocked = false;
-                    self.external_pid = Some(instance.pid);
-                    let url = self.adopt_token(&instance);
-                    self.server.mark_external(&instance, url);
-                    self.refresh_icon(true);
+                    self.adopt_external(&instance, notify)?;
                     return Ok(());
                 }
                 Endpoint::Other(other) => {
@@ -306,9 +329,7 @@ impl App {
         if server::port_open(preferred) {
             let replaced = discover::inspect_profile(self.server.profile(), preferred);
             if let Endpoint::Dsh(instance) = replaced {
-                let url = self.adopt_token(&instance);
-                self.server.mark_external(&instance, url);
-                self.refresh_icon(true);
+                let _ = self.adopt_external(&instance, false);
                 return;
             }
         }
@@ -392,14 +413,18 @@ impl App {
                 }
             }
             Endpoint::Dsh(instance) => {
-                self.port_blocked = false;
-                self.external_pid = Some(instance.pid);
+                if !self.settings.dsh.allow_external {
+                    // The refusal is already recorded; do not repeat it every
+                    // 3 s poll while the same instance stays on the port.
+                    if !self.port_blocked || self.server.state() != ServerState::Failed {
+                        let _ = self.adopt_external(&instance, notify);
+                    }
+                    return;
+                }
                 if self.server.state() != ServerState::External
                     || self.server.port() != instance.port
                 {
-                    let url = self.adopt_token(&instance);
-                    self.server.mark_external(&instance, url);
-                    self.refresh_icon(true);
+                    let _ = self.adopt_external(&instance, notify);
                 }
             }
             Endpoint::Other(other) => {
@@ -422,6 +447,11 @@ impl App {
             OtherReason::AccessDenied => strings.conflict_access,
         };
         let message = i18n::port_conflict(self.lang, other.port, other.pid, name, reason);
+        self.report_port_taken(message, notify)
+    }
+
+    /// Record that the port is not available to the tray and show why.
+    fn report_port_taken(&mut self, message: String, notify: bool) -> String {
         self.port_blocked = true;
         self.external_pid = None;
         self.server.mark_failed(message.clone());
@@ -779,11 +809,30 @@ impl App {
 
     fn quit(&mut self, keep_server: bool) {
         if keep_server {
+            self.remember_left_running();
             self.server.detach();
         } else {
+            left_running::forget();
             self.server.stop();
         }
         unsafe { DestroyWindow(self.hwnd) };
+    }
+
+    /// "Exit tray (keep service)" leaves a dsh the next tray instance must still
+    /// recognize as its own, even with `dsh.allow_external` off. Only a service
+    /// this tray owns is recorded; an adopted external instance is not.
+    fn remember_left_running(&mut self) {
+        if !self.server.state().is_owned() {
+            return;
+        }
+        let (Some(pid), Some(created)) = (self.server.pid(), self.server.created()) else {
+            return;
+        };
+        left_running::remember(&discover::DshInstance {
+            pid,
+            port: self.server.port(),
+            created: Some(created),
+        });
     }
 
     pub fn status_line(&self) -> String {

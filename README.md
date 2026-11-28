@@ -44,9 +44,15 @@ dsh:
   profile: web         # 默认 web；仅支持提供 Web UI 的 profile
   port: 3080           # 占用时自动顺延
   auto_start: true
+  allow_external: false
 ui:
   locale: ""           # 空 = 跟随系统
 ```
+
+`dsh.allow_external` 默认 `false`：托盘只托管自己启动的 dsh。端口上已有别人启动的 dsh
+时不认领（也不问桥接插件、不读令牌缓存），按端口冲突提示；开启后按 D9 只读认领。
+例外是「仅退出托盘（服务继续运行）」留下的那个服务：托盘会写一份不含令牌的
+`pid + 启动时间 + 端口` 记录，下次启动只认领与它完全匹配的实例（读取即删除）。
 
 `dsh.command` / `dsh.node` / `dsh.home` 留空时自动发现：dshvm 的
 `current-bin.txt` / `active-data.txt` → npm 全局 → npx 缓存。

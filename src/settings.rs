@@ -40,6 +40,9 @@ pub struct Dsh {
     pub home: String,
     pub args: Vec<String>,
     pub auto_start: bool,
+    /// Adopt a dsh the tray did not start. Off by default: the tray then treats
+    /// the port as taken instead of managing someone else's instance.
+    pub allow_external: bool,
     pub start_timeout_ms: u64,
 }
 
@@ -102,6 +105,7 @@ impl Default for Settings {
                 home: String::new(),
                 args: Vec::new(),
                 auto_start: true,
+                allow_external: false,
                 start_timeout_ms: 60_000,
             },
             restart: Restart {
@@ -205,6 +209,12 @@ fn apply(
                 Some(flag) => settings.dsh.auto_start = flag,
                 None => warnings.push(format!(
                     "dsh.auto_start: expected true/false, got {value:?}"
+                )),
+            },
+            "allow_external" => match parse_bool(value) {
+                Some(flag) => settings.dsh.allow_external = flag,
+                None => warnings.push(format!(
+                    "dsh.allow_external: expected true/false, got {value:?}"
                 )),
             },
             "start_timeout_ms" => match parse_u64(value) {
@@ -357,6 +367,7 @@ mod tests {
         let settings = Settings::default();
         assert_eq!(settings.dsh.profile, "web");
         assert_eq!(settings.dsh.port, 3080);
+        assert!(!settings.dsh.allow_external);
         assert_eq!(settings.restart.on_exit, RestartPolicy::OnCrash);
         assert_eq!(settings.update.channel, UpdateChannel::Latest);
     }
@@ -369,6 +380,7 @@ dsh:
   port: 3090
   args: ["--foo", "bar"]   # trailing comment
   auto_start: false
+  allow_external: true
 restart:
   on_exit: always
 ui:
@@ -384,6 +396,7 @@ update:
         assert_eq!(settings.dsh.port, 3090);
         assert_eq!(settings.dsh.args, vec!["--foo", "bar"]);
         assert!(!settings.dsh.auto_start);
+        assert!(settings.dsh.allow_external);
         assert_eq!(settings.restart.on_exit, RestartPolicy::Always);
         assert_eq!(settings.ui.locale, "zh");
         assert_eq!(settings.ui.dark_menu, DarkMenu::Never);

@@ -73,6 +73,11 @@ Restarting ──窗口超时────> Failed / Stopped（按 restart.on_exi
 - `restart.on_exit: on_crash`（默认）只在“未请求停止 + 非 0 退出 / 端口先消失”时生效。
 - 正常退出码 0 且没有接替进程 → `Stopped`，不自动拉起。
 - 启动超时默认 60s；超时后保留最后 20 行日志供查看。
+- 外部发现默认关闭（`dsh.allow_external: false`）：端口上已有别人启动的 dsh 时按端口冲突处理
+  （不认领、不问桥接、不读令牌缓存），并提示开启该选项。
+- “仅退出托盘（服务继续运行）”会写一份不含令牌的 `pid + 启动时间 + 端口` 记录到
+  `%LOCALAPPDATA%\dsh-tray\left-running.json`；下次托盘只认领与记录完全匹配的实例
+  （读取即删除），所以默认关闭外部接收也不影响“服务继续运行”后再接手。
 
 ## 6. 模块划分
 
@@ -93,6 +98,7 @@ src/
     server.rs        子进程、Job、stdout 抓 URL、日志
     versions.rs      dshvm 注册表读取（P2）
     discover.rs      端口枚举 + 401 指纹（P2）
+    left_running.rs  “仅退出托盘”留下的自有服务记录
     token.rs         DPAPI 缓存（P2）
     bridge.rs        桥接插件指针 + 管道（P2）
   win/
@@ -199,6 +205,7 @@ DSH · 运行中 · web · 0.2.1-rc.2 · :3080     [禁用]
 
 外部实例时“打开 Web UI”可用但会提示无令牌；启动/停止/重启三项置灰，
 并在菜单里补一行只读说明（状态行同时显示“外部实例（只读）”），避免看起来像坏了。
+这种只读认领需要 `dsh.allow_external: true`；默认关闭时外部 dsh 只表现为端口冲突。
 
 ## 13. 控制面（已落地）
 
@@ -219,6 +226,7 @@ dsh:
   home: ""             # 空 = dshvm active-data / 继承环境
   args: []             # 额外参数
   auto_start: true
+  allow_external: false # 是否接收（只读认领）非托盘启动的 dsh
   start_timeout_ms: 60000
 restart:
   on_exit: on_crash    # never | on_crash | always

@@ -8,7 +8,8 @@ pub enum ServerState {
     Starting,
     /// A child is running and serving (with or without a captured token).
     Running,
-    /// Something else holds the port; we did not start it.
+    /// A dsh we did not start, adopted read-only because `dsh.allow_external`
+    /// is on.
     External,
     /// Our child exited and a replacement may appear within the restart window.
     Restarting,

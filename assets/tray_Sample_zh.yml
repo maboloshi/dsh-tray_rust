@@ -13,6 +13,8 @@ dsh:
   home: ""
   args: []
   auto_start: true
+  # 接收（只读认领）这个端口上并非托盘启动的 dsh；关闭时按端口冲突处理
+  allow_external: false
   start_timeout_ms: 60000
 
 restart:

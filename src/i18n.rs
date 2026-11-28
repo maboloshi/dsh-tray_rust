@@ -173,6 +173,19 @@ pub fn port_conflict(lang: Lang, port: u16, pid: u32, name: &str, reason: &str) 
     }
 }
 
+/// A localized explanation for a dsh on the port that the tray refuses to
+/// adopt because `dsh.allow_external` is off.
+pub fn external_not_allowed(lang: Lang, port: u16, pid: u32) -> String {
+    match lang {
+        Lang::Zh => format!(
+            "端口 {port} 上是外部 dsh（PID {pid}），托盘未接收：tray.yml 的 dsh.allow_external 未开启。停止它，或开启该选项让托盘只读托管这个实例。"
+        ),
+        Lang::En => format!(
+            "Port {port} is held by an external dsh (PID {pid}) the tray does not accept: dsh.allow_external is off. Stop it, or turn the option on to adopt it read-only."
+        ),
+    }
+}
+
 /// Config override first, then the Windows UI language.
 pub fn detect(config_locale: &str) -> Lang {
     let configured = config_locale.trim().to_ascii_lowercase();
