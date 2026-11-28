@@ -11,13 +11,15 @@
 |---|---|---|
 | P0 | 骨架、单实例、托盘/菜单/状态图标、自启、两种退出、配置解析 | 已落地 |
 | P1 | 目标解析、Job、抓 token、动态端口、外部发现、重启策略 | 已落地 |
-| P2 | 版本菜单、更新渠道、控制面 CLI（已落地）；桥接管道、应用窗口 | 进行中 |
+| P2 | 版本菜单、更新渠道、控制面 CLI、桥接插件（原型） | 进行中 |
+| P2 | 应用窗口 | 待排 |
 
 已实现：读取 `tray.yml`、单实例、托盘图标状态、启动/停止/重启 `dsh`、
 从 stdout 抓 `dsh web:` 登录链接、Job Object 归属、开机自启、两种退出语义、中英文界面、
-外部实例 401 指纹确认与日志监管、DPAPI 令牌缓存、dshvm 版本菜单与更新检查、控制面 CLI。
+外部实例指纹确认与日志监管、DPAPI 令牌缓存、dshvm 版本菜单与更新检查、控制面 CLI、
+桥接插件原型（外部/被收养实例也能拿到登录链接）。
 
-尚未实现：桥接插件（外部实例拿不到 token）、应用窗口模式。
+尚未实现：应用窗口模式；桥接插件的分发与自动安装（当前要手动 `dsh plugin` 装）。
 详见 [docs/DESIGN.md](docs/DESIGN.md)。
 
 ## 构建
@@ -61,6 +63,19 @@ dsh-tray.exe quit [--keep-server]
 走本机命名管道 `\\.\pipe\dsh-tray-v1-<hash>`（`<hash>` 由 DSH home + profile 决定），
 ACL 仅当前用户，一问一答 JSON Lines，`status` 不返回 token。
 托盘没在跑时打印一行错误并返回退出码 2。
+
+## 桥接插件（原型）
+
+不是托盘启动的 dsh 不会把 token 交给任何人。装一个宿主插件就能补上：
+
+```powershell
+dsh plugin --profile web add <本仓库的 bridge 目录>
+```
+
+插件在服务进程内按官方路径 `webserver/entry-url` 取当前登录链接，写一份不含 token 的指针
+`%USERPROFILE%\dsh-tray\<pid>.json`，再用命名管道 `\\.\pipe\dsh-tray-bridge-v1-<pid>`
+回答 `{"v":1,"cmd":"session"}`。托盘发现外部实例时先问桥接，再回退 DPAPI 缓存；
+两者都拿不到就只给裸地址（靠 30 天 cookie）。契约见 [bridge/README.md](bridge/README.md)。
 
 ## 文档
 

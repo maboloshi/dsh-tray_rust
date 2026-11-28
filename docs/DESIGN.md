@@ -28,14 +28,17 @@
 1. `dsh web` 启动后打印一行 `dsh web: <带 token 的 URL>`（`dsh-web-app/lib/index.js`）。
 2. 登录令牌由服务进程内 `randomBytes(32)` 生成并存在 `WeakMap`，**没有** CLI/env/配置入口，
    进程重启即换新（`dsh-client-connection/lib/index.js`）。所以“自己生成固定 token”不可行。
-3. 未认证请求返回 `401` + 固定文案 `dsh web authentication required; ...`，
-   可作为“这是不是 DSH”的端口指纹。
+3. 未认证请求返回 `401`：旧版是固定文案 `dsh web authentication required; ...`，
+   0.2.3 起改成登录页（`<dsh-device-pairing>`，英文标题 `Connect to this Host`）。
+   两者都算“这是 DSH”的端口指纹；标记出现在 HTML 约 2KB 之后，读取窗口要够大。
 4. cookie 默认 30 天，且按 `host:port` 绑定；端口一变，旧 cookie 失效。
 5. dshvm 在端口被占用时会自动改用下一个空闲端口，并打印
    `dshvm: port in use - using <port>`。托盘必须自己选口并显式 `--port`。
 6. dshvm 状态文件：`~/.dsh-versions/{versions.json,active.txt,current-bin.txt,active-data.txt}`。
    `active-data.txt` 存在时，`dshvm exec` 用它覆盖 `DSH_HOME`。
 7. `dshvm install` 只安装/注册，不切换版本；`dshvm use` 才切换，且运行中的会话保持旧版本。
+8. `bin.js` 有两种布局：npm 的 `@deepseek-ai/dsh/lib/bin.js` 和 dshvm 的
+   `<version>/apps/cli/lib/bin.js`；进程指纹两种都要认，否则 dshvm 装的 dsh 会被当成陌生程序。
 
 ## 4. 形态：launcher，而不是 sidecar
 
@@ -150,17 +153,17 @@ emit `webserver/entry-url`（`@mode emit`，`packages/host/webserver/src/index.t
 
 ```
 指针（无 token）：%USERPROFILE%\dsh-tray\<pid>.json
-  {"v":1,"pid":1234,"pipe":"dsh-tray-bridge-v1-1234","port":3080,
-   "profile":"web","home":"C:\\Users\\x\\.dsh","startedAt":1764...}
+  {"v":1,"pid":1234,"pipe":"dsh-tray-bridge-v1-1234","port":3080,"startedAt":"..."}
 
 管道：\\.\pipe\dsh-tray-bridge-v1-<pid>   默认 DACL（owner + SYSTEM + Administrators）
 请求：{"v":1,"cmd":"session"}
-应答：{"v":1,"pid":1234,"port":3080,"url":"http://127.0.0.1:3080/?token=..."}
+应答：{"v":1,"ok":true,"pid":1234,"port":3080,"url":"http://127.0.0.1:3080/?token=..."}
 ```
 
-托盘校验：`v` 一致、PID 存活、PID 等于发现的实例、端口一致、profile 一致、URL 为
-loopback 且 `url_matches(port)`、命令行是 `dsh ... <profile>`。任一不符即丢弃并回退
-DPAPI 缓存。token 进程级生成、重启必换，托盘只在内存里留到实例变化为止。
+指针里不放 profile：服务的 `DSH_PROFILE` 可能来自父进程环境而失准，托盘用 pid + 端口识别实例，
+profile 由进程指纹（§3.8）保证。托盘校验：`v` 一致、PID 与端口等于发现的实例、管道名必须是
+`dsh-tray-bridge-v1-<pid>`、应答 pid/port 一致、URL 为 loopback 且 `url_matches(port)`。
+任一不符即丢弃并回退 DPAPI 缓存。token 进程级生成、重启必换；托盘不落盘，实例变了就重问。
 
 桥接插件能力边界：只读、只回答 session、不执行命令、不联网、不落盘 token。
 
@@ -251,7 +254,7 @@ logs:
 | P0 | 骨架、单实例、托盘/菜单/图标状态、自启、两种退出、配置解析 | 已落地 |
 | P1 | 目标解析、Job、stdout 抓 token、动态端口、外部发现、重启策略 | 已落地 |
 | P2 | 版本菜单、更新渠道、控制面 CLI | 已落地 |
-| P2 | 桥接管道（原型）、应用窗口 | 进行中 |
+| P2 | 桥接管道（原型已落地）、应用窗口 | 进行中 |
 | P3 | 会话/用量/通知（经桥接插件） | 待排 |
 
 ## 18. 风险
