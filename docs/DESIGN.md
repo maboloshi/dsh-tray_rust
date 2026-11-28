@@ -91,6 +91,7 @@ src/
     versions.rs      dshvm 注册表读取（P2）
     discover.rs      端口枚举 + 401 指纹（P2）
     token.rs         DPAPI 缓存（P2）
+    bridge.rs        桥接插件指针 + 管道（P2）
   win/
     mod.rs           隐藏窗口、托盘图标、消息循环、主题
     menu.rs          弹出菜单构建与动作映射
@@ -135,23 +136,31 @@ src/
 2. **DPAPI 缓存（v1）**：`%LOCALAPPDATA%\dsh-tray\session.bin`，
    保存 `{pid, process_start_time, port, url}`；托盘重启后校验 PID + 启动时间仍匹配则复用。
    服务重启即失效。
-3. **桥接插件（P2）**：插件在服务进程内通过
-   `connection.authenticatedUrl(webApp.getAdvertisedUrl())` 得到 URL，
-   经命名管道交给托盘；只写不含 token 的指针文件。
+3. **桥接插件（P2）**：插件在服务进程内 emit `webserver/entry-url`，由
+   `authentication-token` 插件把 `BrowserAuth.authenticatedUrl(base)` 填回来，
+   再经命名管道交给托盘；只写不含 token 的指针文件。
 
-## 10. 桥接插件契约（P2）
+## 10. 桥接插件契约（原型）
+
+取 token 只有一条官方路径：插件 `inject: ['webServer', 'webApp']`，向 `webServer`
+emit `webserver/entry-url`（`@mode emit`，`packages/host/webserver/src/index.ts`），
+监听者 `packages/host/authentication-token/src/index.ts` 用
+`BrowserAuth.authenticatedUrl(base)` 把带 token 的 URL push 进 entries。
+`connection.authenticatedUrl` 不存在，`webApp.getAdvertisedUrl()` 只给干净 base URL。
 
 ```
-指针（无 token）：%DSH_HOME%\dsh-tray\bridges\<profile>\<pid>.json
-  {"v":1,"pid":1234,"pipe":"dsh-tray-bridge-v1-<sid8>-1234","port":3080,"startedAt":...}
+指针（无 token）：%USERPROFILE%\dsh-tray\<pid>.json
+  {"v":1,"pid":1234,"pipe":"dsh-tray-bridge-v1-1234","port":3080,
+   "profile":"web","home":"C:\\Users\\x\\.dsh","startedAt":1764...}
 
-管道：\\.\pipe\dsh-tray-bridge-v1-<sid8>-<pid>   ACL 仅当前用户
+管道：\\.\pipe\dsh-tray-bridge-v1-<pid>   默认 DACL（owner + SYSTEM + Administrators）
 请求：{"v":1,"cmd":"session"}
 应答：{"v":1,"pid":1234,"port":3080,"url":"http://127.0.0.1:3080/?token=..."}
 ```
 
-托盘校验：PID 存活、端口确实属于该 PID、URL 为 loopback + http(s)、端口与 PID 一致、
-命令行是 `dsh ... <profile>`。任一不符即丢弃并回退到 stdout/缓存。
+托盘校验：`v` 一致、PID 存活、PID 等于发现的实例、端口一致、profile 一致、URL 为
+loopback 且 `url_matches(port)`、命令行是 `dsh ... <profile>`。任一不符即丢弃并回退
+DPAPI 缓存。token 进程级生成、重启必换，托盘只在内存里留到实例变化为止。
 
 桥接插件能力边界：只读、只回答 session、不执行命令、不联网、不落盘 token。
 
@@ -242,7 +251,7 @@ logs:
 | P0 | 骨架、单实例、托盘/菜单/图标状态、自启、两种退出、配置解析 | 已落地 |
 | P1 | 目标解析、Job、stdout 抓 token、动态端口、外部发现、重启策略 | 已落地 |
 | P2 | 版本菜单、更新渠道、控制面 CLI | 已落地 |
-| P2 | 桥接管道、应用窗口 | 待排 |
+| P2 | 桥接管道（原型）、应用窗口 | 进行中 |
 | P3 | 会话/用量/通知（经桥接插件） | 待排 |
 
 ## 18. 风险

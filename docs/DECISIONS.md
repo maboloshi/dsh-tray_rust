@@ -11,7 +11,7 @@
 | D5 | 进程指纹 = `bin.js` + 配置的 profile，不按 `dsh` 模糊匹配 | 避免误杀 `dsh-plugin-*`、编辑器、构建工具 |
 | D6 | 端口由托盘选，显式传 `--port`，占用顺延 | dshvm 会静默改口（3080→3081），写死端口必坏 |
 | D7 | 令牌只从三条路拿：stdout / DPAPI 缓存 / 桥接插件 | 不支持固定 token；伪造 cookie 属绕过鉴权，不做 |
-| D8 | 桥接插件用“命名管道 + 无 token 指针文件” | token 不落盘；ACL 仅当前用户；只读、只回答 session |
+| D8 | 桥接插件用“命名管道 + 无 token 指针文件”，token 靠 `webserver/entry-url` emit 取得 | token 不落盘；`connection.authenticatedUrl` 不是服务，插件只能用 emit（D8 于 2026-11-28 按源码复核修正）；管道用 Node 默认 DACL（owner/SYSTEM/Admins） |
 | D9 | 外部实例只读认领，不默认接管退出 | 无 token 时只能依赖 30 天 cookie；要登录就“接管并重启” |
 | D10 | `restart.on_exit` 默认 `on_crash` | 托盘自己发起的停止/重启不触发自动拉起 |
 | D11 | 自重启窗口 8s，发现新后端就收养，不额外拉起 | 插件 spawn 新进程后旧进程退出时避免起第三个 |
@@ -30,5 +30,6 @@
 ## 待办（尚未决策）
 
 - 停止策略是否需要“先等空闲再停”：先按硬杀实现，实测丢数据后再改。
-- 桥接插件是否随托盘分发包一起提供安装入口：P2 定。
+- 桥接插件是否随托盘分发包一起提供安装入口：先做本地原型（`dsh plugin --profile web add <repo>\bridge`），
+  验证拿得到 token 之后再定分发形态；托盘代码不写 profile。
 - 应用窗口是否要做任务栏独立图标：P2 定。
