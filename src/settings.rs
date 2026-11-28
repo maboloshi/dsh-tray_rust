@@ -144,6 +144,9 @@ pub fn load() -> (Settings, PathBuf, Vec<String>) {
 /// Parse the supported YAML subset. Returns the settings plus human-readable
 /// warnings for lines that could not be understood.
 pub fn parse_str(text: &str) -> (Settings, Vec<String>) {
+    // A BOM written by Notepad would otherwise glue itself to the first key and
+    // hide the section header.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut settings = Settings::default();
     let mut warnings = Vec::new();
     let mut section = String::new();
@@ -251,7 +254,17 @@ fn apply(
                     "ui.open_on_start: expected true/false, got {value:?}"
                 )),
             },
-            "mode" => settings.ui.mode = scalar(value),
+            "mode" => {
+                let mode = scalar(value);
+                if mode == "browser" || mode.is_empty() {
+                    settings.ui.mode = "browser".to_string();
+                } else {
+                    warnings.push(format!(
+                        "ui.mode: {mode:?} is not implemented yet; the browser UI is used"
+                    ));
+                    settings.ui.mode = mode;
+                }
+            }
             "dark_menu" => {
                 settings.ui.dark_menu = match scalar(value).as_str() {
                     "always" => DarkMenu::Always,
@@ -410,6 +423,31 @@ update:
         let (settings, warnings) = parse_str(text);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(settings.ui.locale, "a#b");
+    }
+
+    #[test]
+    fn a_leading_bom_is_ignored() {
+        let text = "\u{feff}dsh:\n  port: 3091\n";
+        let (settings, warnings) = parse_str(text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(settings.dsh.port, 3091);
+    }
+
+    #[test]
+    fn browser_mode_is_silent_but_other_modes_warn() {
+        let (settings, warnings) = parse_str("ui:\n  mode: browser\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(settings.ui.mode, "browser");
+
+        let (settings, warnings) = parse_str("ui:\n  mode: app_window\n");
+        assert_eq!(settings.ui.mode, "app_window");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("ui.mode"), "{warnings:?}");
+        assert!(warnings[0].contains("app_window"), "{warnings:?}");
+
+        let (settings, warnings) = parse_str("ui:\n  mode: \"\"\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(settings.ui.mode, "browser");
     }
 
     #[test]
