@@ -66,6 +66,11 @@ impl Menu {
             Action::Restart,
             state.is_owned(),
         );
+        if state == crate::state::ServerState::External {
+            // The three items above are intentionally disabled; say why so the
+            // menu does not look broken.
+            menu.disabled(strings.external_readonly);
+        }
         menu.separator();
 
         let logs = menu.submenu(strings.log_menu);
