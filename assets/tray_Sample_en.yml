@@ -13,8 +13,8 @@ dsh:
   home: ""
   args: []
   auto_start: true
-  # Accept (adopt read-only) a dsh on this port that the tray did not start;
-  # off treats it as a port conflict
+  # Manage (adopt read-only) a dsh on this port that the tray did not start;
+  # off still allows "Open Web UI", it just leaves the instance unmanaged
   allow_external: false
   start_timeout_ms: 60000
 

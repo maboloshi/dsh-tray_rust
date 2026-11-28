@@ -361,7 +361,8 @@ impl Server {
             if let crate::dsh::discover::Endpoint::Dsh(instance) =
                 crate::dsh::discover::inspect_profile(&self.profile, self.port)
             {
-                if self.adopt(&instance) {
+                let version = self.version.clone();
+                if self.adopt(&instance, None, version) {
                     return;
                 }
                 self.mark_external(&instance, None);
@@ -386,7 +387,15 @@ impl Server {
         }
     }
 
-    fn adopt(&mut self, instance: &crate::dsh::discover::DshInstance) -> bool {
+    /// Take over a running dsh: put it in a fresh Job Object so the tray owns
+    /// its lifetime again. Used for the replacement our service spawned and for
+    /// the service a previous tray left running on "exit tray (keep service)".
+    pub fn adopt(
+        &mut self,
+        instance: &crate::dsh::discover::DshInstance,
+        token: Option<String>,
+        version: Option<String>,
+    ) -> bool {
         unsafe {
             let handle = OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION
@@ -412,6 +421,7 @@ impl Server {
         self.port = instance.port;
         self.pid = Some(instance.pid);
         self.created = instance.created;
+        self.version = version;
         self.state = ServerState::Running;
         self.started_at = Some(Instant::now());
         self.deadline = None;
@@ -421,8 +431,8 @@ impl Server {
         self.port_lost_ticks = 0;
         self.cache_attempted = false;
         self.last_error = None;
-        if let Ok(mut token) = self.token.lock() {
-            *token = None;
+        if let Ok(mut slot) = self.token.lock() {
+            *slot = token;
         }
         true
     }

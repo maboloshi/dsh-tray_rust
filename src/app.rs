@@ -45,6 +45,12 @@ pub struct App {
     pub lang: Lang,
     pub config_path: PathBuf,
     pub warnings: Vec<String>,
+    /// Full explanation of the current port conflict; the status line only
+    /// carries its one-line summary.
+    failure_hint: Option<String>,
+    /// A dsh on the port that the tray leaves unmanaged (external adoption is
+    /// off). Nothing the tray owns is running, so it cannot stop it on exit.
+    unmanaged_external: bool,
     pub server: Server,
     pub icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
     icon_state: Option<(IconState, bool)>,
@@ -81,6 +87,12 @@ pub fn instance_key(settings: &Settings) -> u64 {
 /// Mutex name scoped to "this DSH home + this profile".
 pub fn instance_name(settings: &Settings) -> String {
     format!("Local\\dsh-tray-{:016x}", instance_key(settings))
+}
+
+/// URL for a dsh the tray does not manage: the live token URL when one is
+/// available, otherwise the bare origin the browser may already be signed in to.
+fn external_web_url(token: Option<String>, port: u16) -> String {
+    token.unwrap_or_else(|| format!("http://127.0.0.1:{port}"))
 }
 
 pub fn run(
@@ -120,6 +132,8 @@ impl App {
             lang,
             config_path,
             warnings,
+            failure_hint: None,
+            unmanaged_external: false,
             server,
             icon: std::ptr::null_mut(),
             icon_state: None,
@@ -227,18 +241,34 @@ impl App {
     }
 
     /// Adopt a dsh the tray did not start. Opt-in: with `dsh.allow_external`
-    /// off, a foreign instance is reported as a taken port instead, so the
-    /// bridge and the token cache are never consulted without consent. The one
-    /// exception is the service this tray left running on "exit tray".
+    /// off, a foreign instance stays unmanaged and the port is reported as
+    /// taken, though "Open Web UI" still reaches it. The one exception is the
+    /// service this tray left running on "exit tray".
     fn adopt_external(
         &mut self,
         instance: &discover::DshInstance,
         notify: bool,
     ) -> Result<(), String> {
         let left_by_us = left_running::take().is_some_and(|left| left.matches(instance));
+        if left_by_us {
+            // "Exit tray (keep service)" left this process running: take it
+            // back into a job so stop/restart work again instead of showing a
+            // read-only external instance.
+            let token = self.adopt_token(instance);
+            let version = crate::dsh::target::resolve(&self.settings)
+                .ok()
+                .and_then(|target| target.version);
+            if self.server.adopt(instance, token, version) {
+                self.port_blocked = false;
+                self.external_pid = None;
+                self.refresh_icon(true);
+                return Ok(());
+            }
+        }
         if !self.settings.dsh.allow_external && !left_by_us {
-            let message = i18n::external_not_allowed(self.lang, instance.port, instance.pid);
-            return Err(self.report_port_taken(message, notify));
+            let blocked = i18n::external_not_adopted(self.lang, instance.port, instance.pid);
+            self.unmanaged_external = true;
+            return Err(self.report_port_taken(blocked, notify));
         }
         self.port_blocked = false;
         self.external_pid = Some(instance.pid);
@@ -252,10 +282,17 @@ impl App {
         match self.server.state() {
             ServerState::Running => self.open_now(),
             ServerState::External => {
-                win::warning(i18n::t(self.lang).external_open_hint);
+                if !self.server.has_token() {
+                    win::warning(i18n::t(self.lang).external_open_hint);
+                }
                 self.open_now();
             }
             ServerState::Stopped | ServerState::Failed => {
+                // A listener the tray will not adopt is still viewable; only
+                // the service operations stay unavailable.
+                if self.open_unmanaged_external() {
+                    return;
+                }
                 self.pending_open = true;
                 // A blocked port must not leave a pending open that fires the
                 // next time some later start succeeds.
@@ -264,6 +301,30 @@ impl App {
                 }
             }
             _ => self.pending_open = true,
+        }
+    }
+
+    /// Open a dsh the tray does not own, looking its token up on demand. False
+    /// when the port holds no dsh.
+    fn open_unmanaged_external(&mut self) -> bool {
+        let Some(url) = self.unmanaged_external_url() else {
+            return false;
+        };
+        let _ = win::shell::open(&url);
+        true
+    }
+
+    /// The Web UI of a dsh the tray does not manage: bridge first, token cache
+    /// second, bare origin last. This is why "Open Web UI" works even with
+    /// `dsh.allow_external` off; nothing is adopted or polled in the background.
+    fn unmanaged_external_url(&self) -> Option<String> {
+        if self.server.state().is_owned() {
+            return None;
+        }
+        let port = self.settings.dsh.port;
+        match discover::inspect(&self.settings, port) {
+            Endpoint::Dsh(instance) => Some(external_web_url(self.adopt_token(&instance), port)),
+            _ => None,
         }
     }
 
@@ -446,20 +507,33 @@ impl App {
             OtherReason::Fingerprint => strings.conflict_fingerprint,
             OtherReason::AccessDenied => strings.conflict_access,
         };
-        let message = i18n::port_conflict(self.lang, other.port, other.pid, name, reason);
-        self.report_port_taken(message, notify)
+        let blocked = i18n::port_conflict(self.lang, other.port, other.pid, name, reason);
+        self.report_port_taken(blocked, notify)
     }
 
     /// Record that the port is not available to the tray and show why.
-    fn report_port_taken(&mut self, message: String, notify: bool) -> String {
+    fn report_port_taken(&mut self, blocked: i18n::Blocked, notify: bool) -> String {
         self.port_blocked = true;
         self.external_pid = None;
-        self.server.mark_failed(message.clone());
+        self.failure_hint = Some(blocked.hint.clone());
+        self.server.mark_failed(blocked.summary.clone());
         self.refresh_icon(true);
+        let detail = format!("{}\n\n{}", blocked.summary, blocked.hint);
         if notify {
-            win::warning(&message);
+            win::warning(&detail);
         }
-        message
+        detail
+    }
+
+    /// The wrapped explanation shown under the status line in the menu.
+    pub fn failure_hint(&self) -> Option<&str> {
+        self.failure_hint.as_deref()
+    }
+
+    /// True while the port holds a dsh the tray does not manage, so "exit and
+    /// stop service" would stop nothing.
+    pub fn has_unmanaged_external(&self) -> bool {
+        self.unmanaged_external
     }
 
     pub fn stop(&mut self) {
@@ -644,8 +718,12 @@ impl App {
                 match self.server.state() {
                     ServerState::Running | ServerState::External => self.open_now(),
                     _ => {
+                        if self.open_unmanaged_external() {
+                            return control::ok_response();
+                        }
                         self.pending_open = true;
                         if let Err(error) = self.start_with_notice(false) {
+                            self.pending_open = false;
                             return control::error_response(&error);
                         }
                     }
@@ -893,6 +971,11 @@ impl App {
     }
 
     fn refresh_icon(&mut self, force: bool) {
+        // The hint belongs to a failed attempt; drop it once the state moves on.
+        if self.server.state() != ServerState::Failed {
+            self.failure_hint = None;
+            self.unmanaged_external = false;
+        }
         let state = match self.server.state() {
             ServerState::Stopped => IconState::Stopped,
             ServerState::Starting => IconState::Starting,
@@ -914,5 +997,19 @@ impl App {
         if !self.icon.is_null() {
             win::update_icon(self.hwnd, self.icon, &self.tooltip(), false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unmanaged_instance_opens_its_token_url_or_the_bare_origin() {
+        assert_eq!(
+            external_web_url(Some("http://127.0.0.1:3080/?token=t".to_string()), 3080),
+            "http://127.0.0.1:3080/?token=t"
+        );
+        assert_eq!(external_web_url(None, 3080), "http://127.0.0.1:3080");
     }
 }

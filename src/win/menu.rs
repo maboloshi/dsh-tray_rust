@@ -47,6 +47,12 @@ impl Menu {
         let state = app.server.state();
 
         menu.disabled(&app.status_line());
+        if let Some(hint) = app.failure_hint() {
+            // A menu item cannot wrap, so a long explanation becomes rows.
+            for row in wrap_hint(hint) {
+                menu.disabled(&row);
+            }
+        }
         menu.separator();
         menu.item(menu.root, strings.open_ui, Action::Open, true);
         menu.separator();
@@ -135,13 +141,13 @@ impl Menu {
 
         let exit = menu.submenu(strings.exit_menu);
         menu.item(exit, strings.exit_keep, Action::QuitKeep, true);
-        // The tray never terminates an external service (D9), so offering
+        // The tray never terminates a service it does not own (D9); offering
         // "exit and stop" there would be a lie.
         menu.item(
             exit,
             strings.exit_stop,
             Action::QuitStop,
-            state != crate::state::ServerState::External,
+            can_stop_on_exit(state, app.has_unmanaged_external()),
         );
 
         Some(menu)
@@ -249,4 +255,80 @@ pub fn show(app: &mut App, x: i32, y: i32) {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// "Exit and stop service" is honest only when the tray owns nothing running,
+/// or owns exactly the service it would stop. An adopted instance and an
+/// unmanaged dsh both outlive the tray.
+fn can_stop_on_exit(state: crate::state::ServerState, unmanaged_external: bool) -> bool {
+    state != crate::state::ServerState::External && !unmanaged_external
+}
+
+/// Menu width budget for one explanation row, in columns of the menu font.
+const HINT_COLUMNS: usize = 56;
+
+/// Split an explanation into menu-sized rows. Breaks prefer `；`/`;` and fall
+/// back to a hard column break; CJK and other non-ASCII characters count as two
+/// columns, matching the proportional menu font.
+fn wrap_hint(text: &str) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut columns = 0usize;
+    for ch in text.chars() {
+        let width = if ch.is_ascii() { 1 } else { 2 };
+        if columns + width > HINT_COLUMNS && !row.is_empty() {
+            rows.push(row.trim_end().to_string());
+            row.clear();
+            columns = 0;
+        }
+        row.push(ch);
+        columns += width;
+        if matches!(ch, '；' | ';') {
+            rows.push(row.trim().to_string());
+            row.clear();
+            columns = 0;
+        }
+    }
+    let last = row.trim();
+    if !last.is_empty() {
+        rows.push(last.to_string());
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::state::ServerState;
+
+    use super::*;
+
+    #[test]
+    fn exit_and_stop_is_offered_only_for_a_service_the_tray_can_stop() {
+        assert!(can_stop_on_exit(ServerState::Running, false));
+        assert!(can_stop_on_exit(ServerState::Failed, false));
+        assert!(can_stop_on_exit(ServerState::Stopped, false));
+        assert!(!can_stop_on_exit(ServerState::External, false));
+        assert!(!can_stop_on_exit(ServerState::Failed, true));
+        assert!(!can_stop_on_exit(ServerState::Stopped, true));
+    }
+
+    #[test]
+    fn explanations_break_on_semicolons_then_by_width() {
+        assert_eq!(wrap_hint("one; two;"), vec!["one;", "two;"]);
+
+        let ascii = "x".repeat(2 * HINT_COLUMNS);
+        let rows = wrap_hint(&ascii);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.len() <= HINT_COLUMNS));
+        assert_eq!(rows.concat(), ascii);
+
+        let cjk = "汉".repeat(HINT_COLUMNS);
+        let rows = wrap_hint(&cjk);
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|row| row.chars().count() <= HINT_COLUMNS / 2)
+        );
+        assert_eq!(rows.concat(), cjk);
+    }
 }

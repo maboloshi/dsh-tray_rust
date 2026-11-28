@@ -163,26 +163,47 @@ pub fn t(lang: Lang) -> &'static T {
     }
 }
 
+/// A port the tray cannot use: a one-line `summary` for the status line and
+/// tooltip, plus the full `hint` for dialogs and wrapped menu rows.
+pub struct Blocked {
+    pub summary: String,
+    pub hint: String,
+}
+
 /// A localized explanation for a port that belongs to something else.
-pub fn port_conflict(lang: Lang, port: u16, pid: u32, name: &str, reason: &str) -> String {
+pub fn port_conflict(lang: Lang, port: u16, pid: u32, name: &str, reason: &str) -> Blocked {
     match lang {
-        Lang::Zh => format!("端口 {port} 被其他程序占用：{name}（PID {pid}）。{reason}。"),
-        Lang::En => {
-            format!("Port {port} is used by another program: {name} (PID {pid}). {reason}.")
-        }
+        Lang::Zh => Blocked {
+            summary: "端口被其他程序占用".to_string(),
+            hint: format!(
+                "端口 {port} 被 {name}（PID {pid}）占用：{reason}；停止它，或改用别的端口。"
+            ),
+        },
+        Lang::En => Blocked {
+            summary: "Port used by another program".to_string(),
+            hint: format!(
+                "Port {port} is held by {name} (PID {pid}): {reason}; stop it or pick another port."
+            ),
+        },
     }
 }
 
-/// A localized explanation for a dsh on the port that the tray refuses to
-/// adopt because `dsh.allow_external` is off.
-pub fn external_not_allowed(lang: Lang, port: u16, pid: u32) -> String {
+/// A localized explanation for a dsh on the port that the tray leaves
+/// unmanaged because `dsh.allow_external` is off.
+pub fn external_not_adopted(lang: Lang, port: u16, pid: u32) -> Blocked {
     match lang {
-        Lang::Zh => format!(
-            "端口 {port} 上是外部 dsh（PID {pid}），托盘未接收：tray.yml 的 dsh.allow_external 未开启。停止它，或开启该选项让托盘只读托管这个实例。"
-        ),
-        Lang::En => format!(
-            "Port {port} is held by an external dsh (PID {pid}) the tray does not accept: dsh.allow_external is off. Stop it, or turn the option on to adopt it read-only."
-        ),
+        Lang::Zh => Blocked {
+            summary: "外部 dsh 未接管".to_string(),
+            hint: format!(
+                "端口 {port} 上是外部 dsh（PID {pid}）；「打开 Web UI」仍可用；要托管请停止它，或开启 dsh.allow_external。"
+            ),
+        },
+        Lang::En => Blocked {
+            summary: "External dsh not managed".to_string(),
+            hint: format!(
+                "Port {port} is held by an external dsh (PID {pid}); Open Web UI still works; stop it or enable dsh.allow_external to manage it."
+            ),
+        },
     }
 }
 
