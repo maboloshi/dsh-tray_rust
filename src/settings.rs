@@ -481,7 +481,7 @@ mod tests {
             "http://127.0.0.1:7890",
             "127.0.0.1:7890",
         ] {
-            let (settings, warnings) = parse_str(&format!("update:\n  proxy: \"{value}\"\n"));
+            let (_, warnings) = parse_str(&format!("update:\n  proxy: \"{value}\"\n"));
             assert!(warnings.is_empty(), "{value}: {warnings:?}");
         }
 
