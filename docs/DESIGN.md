@@ -21,6 +21,7 @@
 - 非 Web profile（`tui`、`headless`）——它们没有端口和登录链接，托盘只剩进程启停，v1 不做。
 - 独立的 Edge/Chrome 应用窗口（P2）。
 - 自更新。
+- dshvm 自身的安装/升级，以及 dshvm 历史版本的删除与磁盘清理。
 
 ## 3. 关键事实
 
@@ -40,6 +41,9 @@
 7. `dshvm install` 只安装/注册，不切换版本；`dshvm use` 才切换，且运行中的会话保持旧版本。
 8. `bin.js` 有两种布局：npm 的 `@deepseek-ai/dsh/lib/bin.js` 和 dshvm 的
    `<version>/apps/cli/lib/bin.js`；进程指纹两种都要认，否则 dshvm 装的 dsh 会被当成陌生程序。
+9. dshvm 用 `dsh.node`（留空则 PATH）找 `node.exe`；`dshvm.js` 依次在 node 同目录、PATH、
+   `%APPDATA%\npm` 下找 `node_modules/@dsh-so/dshvm/bin/dshvm.js`，始终 `node dshvm.js`
+   直跑，不经过 `.cmd` / PowerShell shim。`DSHVM_HOME` 覆盖默认的 `~/.dsh-versions`。
 
 ## 4. 形态：launcher，而不是 sidecar
 
@@ -129,6 +133,10 @@ src/
 5. 读线程逐行落日志（运行中按 `logs.max_bytes` / `logs.keep` 轮转，token URL 脱敏），
    解析 `dsh web: ` 行得到 token URL（只在内存 + DPAPI 缓存）。
 6. 端口就绪 / URL 出现后进入 Running。
+
+托盘启动时按 `dsh.auto_start`（默认 true）尝试拉起服务；`ui.open_on_start`（默认 true）
+在服务可用后打开 Web UI。自动启动失败只更新图标和菜单提示，不弹阻塞对话框；用户主动
+「启动服务」失败才弹窗。
 
 停止：
 
@@ -232,9 +240,18 @@ DSH · 运行中 · web · 0.2.1-rc.2 · :3080     [禁用]
 查看日志 ▶  打开日志 / 打开所在目录
 ────────
 开机自启 ✓
-更多 ▶  重载配置 / 打开 tray.yml / 打开 DSH 配置目录 / 关于
+更多 ▶  重载配置 / 打开 tray.yml / 打开 DSH 配置目录
+        DSH 版本 ▶  已安装版本（当前打勾）/ 检查更新 / 安装更新
+        关于
 退出 ▶  按状态生成，见下
 ```
+
+左键（`NIN_SELECT` / `NIN_KEYSELECT`）直接打开 Web UI，服务未运行会先启动；
+右键（`WM_CONTEXTMENU`）才弹菜单。再启动一次 exe 时，若互斥名已被占用，就通过控制面
+`show` 把隐藏的图标显示回来，而不是静默退出。
+
+「DSH 版本」子菜单只在检测到 dshvm 时列出 `versions.json` 的已安装版本；`pinned` 渠道下
+更新项置灰。状态栏与「关于」里的版本、端口、配置路径都来自当前实例。
 
 「重载配置」随时可用：它重读启动时解析出的那一份 `tray.yml`，不重新解析配置文件路径。
 可见变化的项立即重画菜单/图标；需要新进程的项在界面上说明何时生效（见 §14）。
@@ -270,6 +287,7 @@ ACL 仅当前用户；不提供任意命令执行；`status` 不返回 token。
 ## 14. 配置 `tray.yml`
 
 exe 同目录优先（非空文件），否则 `%APPDATA%\dsh-tray\tray.yml`。
+文件不存在时按内置默认值运行；「打开 tray.yml」在缺失时先写一份带注释的示例再打开。
 
 ```yaml
 dsh:
@@ -332,6 +350,10 @@ logs:
   `npm_config_https_proxy`）注入 `dshvm` 子进程，dshvm 内部就是 `npm view` / `npm install`。
 - 失败按阶段（会话/连接/请求/发送/响应/状态码/解析）报错，带 Win32 错误码与源、代理策略。
 - 应用：`dshvm install <version>` → `dshvm use <version>` → 重启；只升不降，回退走版本菜单。
+  安装输出追加到实例日志目录的 `update.log`；`install` 超时 600s、`use` 超时 60s，
+  超时会杀掉 dshvm 子进程并报错。
+- `pinned` 时不发起检查、不提供安装；安装完成只重启托盘自有的服务，外部实例只提示。
+- 托盘不删除 dshvm 版本，也不清理 `~/.dsh-versions`；历史版本删除由用户用 dshvm 完成。
 
 ## 16. 技术选型
 
