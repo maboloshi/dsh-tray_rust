@@ -10,6 +10,9 @@ keywords = ["dsh", "deepseek", "harness", "tray", "windows"]
 categories = ["command-line-utilities"]
 
 [dependencies]
+# Features are additive: `winreg` also turns on Foundation, Security and
+# Storage_FileSystem, but they stay listed here because this crate uses them
+# directly. Keep the list to what the code actually calls.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -17,13 +20,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security_Authorization",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
-    "Win32_System_Environment",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_Threading",
-    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Console",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinHttp",
