@@ -28,15 +28,22 @@
 
 ### 获取
 
-预编译版（单文件 exe）计划后续在 [GitHub Releases](https://github.com/maboloshi/dsh-tray_rust/releases) 发布；
-在那之前，先从源码构建：
+从 [GitHub Releases](https://github.com/maboloshi/dsh-tray_rust/releases) 下载
+`dsh-tray-vX.Y.Z-win-x64.zip`，解压后把 `dsh-tray.exe` 放到任意可写目录，双击运行；
+不需要管理员权限。压缩包里的 `tray.yml` 是示例配置，可以照它修改，也可以直接删掉改用内置默认值。
+
+首个发布标记为预发布（Pre-release），仍在收集反馈；遇到问题请到
+[Issues](https://github.com/maboloshi/dsh-tray_rust/issues) 反馈。每个版本都附带
+`SHA256SUMS.txt`，可用 `Get-FileHash .\dsh-tray-vX.Y.Z-win-x64.zip -Algorithm SHA256` 校验。
+
+也可以从源码构建：
 
 ```powershell
 cargo build --release
 # 产物：target\release\dsh-tray.exe
 ```
 
-把 exe 放到任意可写目录，双击运行；不需要管理员权限。发布后直接下载对应版本即可，无需自行编译。
+从源码构建的 exe 同样可以直接运行，配置文件位置见下方「配置」。
 
 ### 第一次运行
 
