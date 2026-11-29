@@ -4,7 +4,7 @@
 //! scalars and inline `[a, b]` lists. Anything else is ignored with a warning;
 //! a broken config must never stop the tray from starting.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::i18n::Lang;
 use crate::paths;
@@ -153,13 +153,17 @@ impl Default for Settings {
 /// Load the config next to the executable or under `%APPDATA%`.
 pub fn load() -> (Settings, PathBuf, Vec<String>) {
     let path = paths::config_path();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            let (settings, warnings) = parse_str(&text);
-            (settings, path, warnings)
-        }
+    match read(&path) {
+        Ok((settings, warnings)) => (settings, path, warnings),
         Err(_) => (Settings::default(), path, Vec::new()),
     }
+}
+
+/// Read and parse one config file. Unlike [`load`], a read failure is reported:
+/// a reload is an explicit request and must not silently fall back to defaults.
+pub fn read(path: &Path) -> Result<(Settings, Vec<String>), String> {
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    Ok(parse_str(&text))
 }
 
 /// Parse the supported YAML subset. Returns the settings plus human-readable

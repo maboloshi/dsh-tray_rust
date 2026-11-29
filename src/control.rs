@@ -48,6 +48,7 @@ pub enum Command {
     Start,
     Stop,
     Restart,
+    Reload,
     Show,
     Quit { keep_server: bool },
 }
@@ -150,6 +151,22 @@ pub fn run_cli(settings: &Settings, args: &[String]) -> Option<i32> {
             print_status(&response);
         }
     } else {
+        if command == Command::Reload {
+            for warning in response
+                .get("warnings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                eprintln!("warning: {warning}");
+            }
+            if response.get("tray_restart").and_then(Value::as_bool) == Some(true) {
+                eprintln!("dsh-tray: restart the tray to apply dsh.home / dsh.profile");
+            } else if response.get("service_restart").and_then(Value::as_bool) == Some(true) {
+                eprintln!("dsh-tray: new dsh launch settings apply on the next start or restart");
+            }
+        }
         println!("ok");
     }
     Some(0)
@@ -187,6 +204,7 @@ fn parse_cli(args: &[String]) -> Option<(Command, bool)> {
         "start" if rest.is_empty() => Command::Start,
         "stop" if rest.is_empty() => Command::Stop,
         "restart" if rest.is_empty() => Command::Restart,
+        "reload" if rest.is_empty() => Command::Reload,
         "show" if rest.is_empty() => Command::Show,
         "hide" if rest.is_empty() => Command::Quit { keep_server: true },
         "quit" => match rest {
@@ -206,6 +224,7 @@ fn command_name(command: Command) -> &'static str {
         Command::Start => "start",
         Command::Stop => "stop",
         Command::Restart => "restart",
+        Command::Reload => "reload",
         Command::Show => "show",
         Command::Quit { .. } => "quit",
     }
@@ -213,7 +232,7 @@ fn command_name(command: Command) -> &'static str {
 
 fn usage() {
     eprintln!(
-        "usage: dsh-tray.exe [status [--json] | open | start | stop | restart | show | hide | quit [--keep-server]]"
+        "usage: dsh-tray.exe [status [--json] | open | start | stop | restart | reload | show | hide | quit [--keep-server]]"
     );
 }
 
@@ -311,6 +330,7 @@ fn parse_request(line: &str) -> Option<Command> {
         "start" => Some(Command::Start),
         "stop" => Some(Command::Stop),
         "restart" => Some(Command::Restart),
+        "reload" => Some(Command::Reload),
         "show" => Some(Command::Show),
         "quit" => Some(Command::Quit {
             keep_server: value
@@ -328,6 +348,26 @@ pub fn ok_response() -> String {
 
 pub fn error_response(message: &str) -> String {
     json!({"v": 1, "ok": false, "error": message}).to_string()
+}
+
+/// The reloaded settings took effect, but some of them wait for a later start.
+pub fn reload_response(
+    error: Option<String>,
+    warnings: &[String],
+    service_restart: bool,
+    tray_restart: bool,
+) -> String {
+    match error {
+        Some(error) => error_response(&error),
+        None => json!({
+            "v": 1,
+            "ok": true,
+            "warnings": warnings,
+            "service_restart": service_restart,
+            "tray_restart": tray_restart,
+        })
+        .to_string(),
+    }
 }
 
 pub fn status_response(app: &App) -> String {

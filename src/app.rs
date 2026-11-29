@@ -33,7 +33,12 @@ const TOKEN_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 const CONFLICT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 enum UpdateEvent {
-    Checked(Result<update::CachedTags, update::UpdateError>),
+    Checked {
+        result: Result<update::CachedTags, update::UpdateError>,
+        /// The source this result came from: a reload may have switched it
+        /// while the request was in flight.
+        registry: String,
+    },
     Installed {
         version: String,
         result: Result<(), String>,
@@ -43,6 +48,55 @@ enum UpdateEvent {
 struct TokenLookup {
     pid: u32,
     url: Option<String>,
+}
+
+/// What a reloaded `tray.yml` cannot apply in place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ReloadPlan {
+    /// `dsh.command` / `node` / `port` / `args` / `start_timeout_ms` changed:
+    /// the next start uses them, the running child does not.
+    service: bool,
+    /// `dsh.home` / `dsh.profile` changed: they name the mutex, control pipe,
+    /// token cache and log directory, so only a new tray process may adopt them.
+    identity: bool,
+}
+
+struct ReloadReport {
+    plan: ReloadPlan,
+    warnings: Vec<String>,
+    error: Option<String>,
+}
+
+/// Split a config change into "applies now" and "wait for a later start".
+fn plan_reload(current: &Settings, next: &Settings) -> ReloadPlan {
+    // Compare the raw fields: the effective home can also move when dshvm
+    // switches `active-data.txt`, and that is not a `tray.yml` edit.
+    let identity = current.dsh.home.trim() != next.dsh.home.trim()
+        || target::profile(current) != target::profile(next);
+    let service = current.dsh.command != next.dsh.command
+        || current.dsh.node != next.dsh.node
+        || current.dsh.port != next.dsh.port
+        || current.dsh.args != next.dsh.args
+        || current.dsh.start_timeout_ms != next.dsh.start_timeout_ms;
+    ReloadPlan { service, identity }
+}
+
+/// Keep the identity the running tray was built around; the rest of `next` is
+/// adopted as-is.
+fn keep_identity(current: &Settings, mut next: Settings) -> Settings {
+    next.dsh.home = current.dsh.home.clone();
+    next.dsh.profile = current.dsh.profile.clone();
+    next
+}
+
+/// Fresh cached dist-tags for the configured source, if there are any.
+fn cached_update_tags(settings: &Settings) -> Option<update::TagInfo> {
+    if settings.update.channel == UpdateChannel::Pinned {
+        return None;
+    }
+    update::load_cache(&settings.update.registry)
+        .filter(update::is_fresh)
+        .map(|cached| cached.tags)
 }
 
 pub struct App {
@@ -144,13 +198,7 @@ impl App {
         let server = Server::stopped(&settings, paths.clone(), lang);
         let dshvm = versions::Dshvm::discover(&settings);
         let installed = versions::read_installed();
-        let update_tags = if settings.update.channel == UpdateChannel::Pinned {
-            None
-        } else {
-            update::load_cache(&settings.update.registry)
-                .filter(update::is_fresh)
-                .map(|cached| cached.tags)
-        };
+        let update_tags = cached_update_tags(&settings);
         let update_target = update_tags.as_ref().and_then(|tags| {
             update::upgrade_target(installed.active.as_deref(), tags, settings.update.channel)
         });
@@ -810,7 +858,7 @@ impl App {
         std::thread::spawn(move || {
             let result = update::check(&registry, &proxy);
             if let Ok(mut slot) = events.lock() {
-                *slot = Some(UpdateEvent::Checked(result));
+                *slot = Some(UpdateEvent::Checked { result, registry });
             }
             win::post_update_event(hwnd as HWND);
         });
@@ -854,7 +902,10 @@ impl App {
         };
         let strings = i18n::t(self.lang);
         match event {
-            UpdateEvent::Checked(Ok(cached)) => {
+            UpdateEvent::Checked {
+                result: Ok(cached),
+                registry,
+            } if registry == self.settings.update.registry => {
                 self.update_checking = false;
                 self.update_tags = Some(cached.tags);
                 self.refresh_update_target();
@@ -868,12 +919,20 @@ impl App {
                     None => win::about(self.hwnd, strings.up_to_date),
                 }
             }
-            UpdateEvent::Checked(Err(error)) => {
+            UpdateEvent::Checked {
+                result: Err(error),
+                registry,
+            } if registry == self.settings.update.registry => {
                 self.update_checking = false;
                 let proxy = i18n::proxy_label(self.lang, &self.settings.update.proxy);
                 let body =
                     i18n::update_failure(self.lang, &error, &self.settings.update.registry, &proxy);
                 win::warning(&format!("{}\n\n{body}", strings.check_failed));
+            }
+            UpdateEvent::Checked { .. } => {
+                // The registry changed while this check was running; its answer
+                // describes the old source and must not be shown as the new one.
+                self.update_checking = false;
             }
             UpdateEvent::Installed { version, result } => {
                 self.update_installing = false;
@@ -1001,6 +1060,15 @@ impl App {
                     Err(error) => control::error_response(&error),
                 }
             }
+            ControlCommand::Reload => {
+                let report = self.reload_config();
+                control::reload_response(
+                    report.error,
+                    &report.warnings,
+                    report.plan.service,
+                    report.plan.identity,
+                )
+            }
             ControlCommand::Quit { keep_server: true } => {
                 let state = self.server.state();
                 if !state.is_active() {
@@ -1037,6 +1105,7 @@ impl App {
             Action::OpenLog => self.open_log(),
             Action::OpenLogFolder => self.open_log_folder(),
             Action::ToggleAutostart => self.toggle_autostart(),
+            Action::Reload => self.reload_config_with_notice(),
             Action::OpenConfig => self.open_config(),
             Action::OpenDshHome => self.open_dsh_home(),
             Action::UseVersion(index) => self.use_version(index),
@@ -1119,6 +1188,81 @@ impl App {
                 path.display()
             ));
         }
+    }
+
+    /// Re-read `tray.yml` and apply everything that does not need a new
+    /// process. The menu adds the explanation; the control plane returns it.
+    fn reload_config(&mut self) -> ReloadReport {
+        let (next, warnings) = match crate::settings::read(&self.config_path) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                return ReloadReport {
+                    plan: ReloadPlan::default(),
+                    warnings: Vec::new(),
+                    error: Some(error),
+                };
+            }
+        };
+        let plan = plan_reload(&self.settings, &next);
+        let next = if plan.identity {
+            // A new home/profile would re-key the mutex, pipe and on-disk state
+            // under a running process. Keep the old identity and say so.
+            keep_identity(&self.settings, next)
+        } else {
+            next
+        };
+        self.settings = next;
+        self.warnings = warnings;
+        self.lang = i18n::detect(&self.settings.ui.locale);
+        self.apply_theme();
+        self.server.apply_reload(&self.settings, self.lang);
+        self.dshvm = versions::Dshvm::discover(&self.settings);
+        self.installed = versions::read_installed();
+        self.update_tags = cached_update_tags(&self.settings);
+        self.refresh_update_target();
+        self.refresh_icon(true);
+        // `dsh.allow_external` and `dsh.port` decide how a listener we do not
+        // own is classified, so re-evaluate the current port right away.
+        self.discover_external(false);
+        ReloadReport {
+            plan,
+            warnings: self.warnings.clone(),
+            error: None,
+        }
+    }
+
+    fn reload_config_with_notice(&mut self) {
+        let report = self.reload_config();
+        let strings = i18n::t(self.lang);
+        if let Some(error) = report.error {
+            win::warning(&format!(
+                "{}\n\n{}\n{error}",
+                strings.reload_failed,
+                self.config_path.display()
+            ));
+            return;
+        }
+        if report.warnings.is_empty() && !report.plan.service && !report.plan.identity {
+            return;
+        }
+        let mut text = strings.reload_done.to_string();
+        if report.plan.identity {
+            text.push('\n');
+            text.push_str(strings.reload_tray_restart);
+        }
+        if report.plan.service {
+            text.push('\n');
+            text.push_str(strings.reload_service_restart);
+        }
+        if !report.warnings.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(strings.about_warnings);
+            for warning in &report.warnings {
+                text.push_str("\n· ");
+                text.push_str(warning);
+            }
+        }
+        win::about(self.hwnd, &text);
     }
 
     fn open_dsh_home(&mut self) {
@@ -1292,5 +1436,49 @@ mod tests {
         let mut other = settings.clone();
         other.dsh.profile = "tui".to_string();
         assert_ne!(key, instance_key(&other));
+    }
+
+    #[test]
+    fn a_reload_reports_only_what_needs_a_later_start() {
+        let current = Settings::default();
+
+        let mut live = current.clone();
+        live.ui.locale = "zh".to_string();
+        live.logs.max_bytes = 1_048_576;
+        live.update.registry = "https://registry.npmmirror.com".to_string();
+        assert_eq!(plan_reload(&current, &live), ReloadPlan::default());
+
+        let mut launch = current.clone();
+        launch.dsh.port = 3091;
+        assert_eq!(
+            plan_reload(&current, &launch),
+            ReloadPlan {
+                service: true,
+                identity: false,
+            }
+        );
+
+        let mut profile = current.clone();
+        profile.dsh.profile = "tui".to_string();
+        let plan = plan_reload(&current, &profile);
+        assert!(plan.identity && !plan.service);
+
+        let mut home = current.clone();
+        home.dsh.home = r"C:\dsh-alt".to_string();
+        assert!(plan_reload(&current, &home).identity);
+    }
+
+    #[test]
+    fn a_reload_keeps_the_running_instance_identity() {
+        let current = Settings::default();
+        let mut next = current.clone();
+        next.dsh.profile = "tui".to_string();
+        next.dsh.home = r"C:\dsh-alt".to_string();
+        next.ui.locale = "zh".to_string();
+
+        let next = keep_identity(&current, next);
+        assert_eq!(next.dsh.profile, current.dsh.profile);
+        assert_eq!(next.dsh.home, current.dsh.home);
+        assert_eq!(next.ui.locale, "zh");
     }
 }

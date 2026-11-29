@@ -17,7 +17,7 @@
 已实现：读取 `tray.yml`、单实例、托盘图标状态、启动/停止/重启 `dsh`、
 从 stdout 抓 `dsh web:` 登录链接、Job Object 归属、开机自启、两种退出语义、中英文界面、
 外部实例指纹确认与日志监管、DPAPI 令牌缓存、dshvm 版本菜单与更新检查、控制面 CLI、
-桥接插件原型（外部/被收养实例也能拿到登录链接）。
+配置热重载、桥接插件原型（外部/被收养实例也能拿到登录链接）。
 
 退出菜单按状态生成。托盘托管着自己的服务时是两项：**隐藏托盘（服务继续运行）** 会移除
 托盘图标，但托盘进程留在后台，继续持有 Job 和 stdout 管道（否则 dsh 下一次写日志会因
@@ -44,6 +44,14 @@ cargo test
 默认值见 [assets/tray_Sample_zh.yml](assets/tray_Sample_zh.yml)。
 菜单「更多 → 打开 tray.yml」在文件不存在时会先写一份带注释的默认配置再打开；
 `.yml` 没有真实关联（只挂着系统的「选取应用」）时用记事本打开。
+
+改完配置不必重启托盘：菜单「更多 → 重载配置」或 `dsh-tray.exe reload` 会重读同一份
+`tray.yml`。`ui.locale` / `ui.dark_menu`、`update.*`、`restart.*`、`logs.*`、
+`dsh.allow_external` 立即生效（`dsh.auto_start` / `ui.open_on_start` 仍只在启动时判断）；
+`dsh.command` / `node` / `port` / `args` / `start_timeout_ms` 在下次启动或重启服务时生效；
+`dsh.home` / `dsh.profile` 决定互斥名、控制面管道与令牌缓存目录，必须重启托盘。
+读取失败时保留当前配置；解析警告会写进「关于」。改这两项后命令行会按新配置算管道名、
+找不到旧托盘，请用菜单「重载配置」再重启托盘。
 
 ```yaml
 dsh:
@@ -80,7 +88,7 @@ dshvm→npm。缓存按源隔离：换了源，旧的 24h 缓存自动作废。
 ```powershell
 dsh-tray.exe status          # state=… port=… version=… token=…
 dsh-tray.exe status --json
-dsh-tray.exe open | start | stop | restart
+dsh-tray.exe open | start | stop | restart | reload
 dsh-tray.exe show | hide
 dsh-tray.exe quit [--keep-server]
 ```

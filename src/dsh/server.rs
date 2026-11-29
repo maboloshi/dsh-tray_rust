@@ -129,6 +129,8 @@ pub struct Server {
     version: Option<String>,
     token: Arc<Mutex<Option<String>>>,
     lines: Arc<Mutex<VecDeque<String>>>,
+    /// Shared with the stdout/stderr readers so log rotation follows a reload.
+    log: Option<Arc<Mutex<LogSink>>>,
     paths: InstancePaths,
     lang: Lang,
     log_path: PathBuf,
@@ -160,6 +162,7 @@ impl Server {
             version: None,
             token: Arc::new(Mutex::new(None)),
             lines: Arc::new(Mutex::new(VecDeque::new())),
+            log: None,
             log_path: paths.server_log(),
             paths,
             lang,
@@ -280,6 +283,7 @@ impl Server {
             version: target.version,
             token,
             lines,
+            log: log.clone(),
             paths,
             lang,
             log_path,
@@ -609,6 +613,32 @@ impl Server {
         self.started_at = None;
         self.state = ServerState::Stopped;
         self.stop_requested = false;
+        // The readers are gone with the child; a reloaded log size is picked up
+        // by the next `start_at`.
+        self.log = None;
+    }
+
+    /// Apply the settings that can change without respawning: restart policy,
+    /// restart window, log rotation and the language of later error strings.
+    /// Launch-only settings (`dsh.command`, `node`, `port`, `args`, timeout) are
+    /// read again by [`Self::start_at`]; `home`/`profile` never change in place
+    /// because they name this instance.
+    pub fn apply_reload(&mut self, settings: &Settings, lang: Lang) {
+        self.restart_policy = settings.restart.on_exit;
+        self.restart_window = Duration::from_millis(settings.restart.window_ms);
+        self.lang = lang;
+        if let Some(log) = &self.log {
+            if let Ok(mut sink) = log.lock() {
+                sink.max_bytes = settings.logs.max_bytes;
+                sink.keep = settings.logs.keep;
+            }
+        }
+        if !self.state.is_active() {
+            // Nothing owns the old port/profile, so the menu and the next
+            // discovery round should already show the reloaded ones.
+            self.port = settings.dsh.port;
+            self.profile = target::profile(settings);
+        }
     }
 
     /// Let go of everything the tray holds on a service it does not own, without

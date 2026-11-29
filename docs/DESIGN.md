@@ -232,9 +232,12 @@ DSH · 运行中 · web · 0.2.1-rc.2 · :3080     [禁用]
 查看日志 ▶  打开日志 / 打开所在目录
 ────────
 开机自启 ✓
-更多 ▶  打开 tray.yml / 打开 DSH 配置目录 / 关于
+更多 ▶  重载配置 / 打开 tray.yml / 打开 DSH 配置目录 / 关于
 退出 ▶  按状态生成，见下
 ```
+
+「重载配置」随时可用：它重读启动时解析出的那一份 `tray.yml`，不重新解析配置文件路径。
+可见变化的项立即重画菜单/图标；需要新进程的项在界面上说明何时生效（见 §14）。
 
 退出子菜单（`exit_plan`，纯函数，有单测）：
 
@@ -253,7 +256,7 @@ DSH · 运行中 · web · 0.2.1-rc.2 · :3080     [禁用]
 
 ## 13. 控制面（已落地）
 
-`dsh-tray.exe status --json | open | start | stop | restart | show | hide | quit [--keep-server]`，
+`dsh-tray.exe status --json | open | start | stop | restart | reload | show | hide | quit [--keep-server]`，
 通过命名管道 `\\.\pipe\dsh-tray-v1-<hash>` 发 JSON Lines，一问一答。
 管道实例常驻复用，不每个请求销毁重建；客户端断开（`ERROR_NO_DATA`）只重置当前连接；
 读请求有 5s 超时，一个不说话的客户端不能卡死整个控制面。
@@ -261,6 +264,8 @@ ACL 仅当前用户；不提供任意命令执行；`status` 不返回 token。
 `hide` 与 `quit --keep-server` 等价：只在 `is_owned()` 时隐藏托盘、进程留在后台；
 只读状态下 `hide` 返回错误（提示用 `quit`），`quit` 只退出托盘、不碰外部服务。
 `quit` 在自有服务下结束托盘进程并停止服务。
+`reload` 与菜单「重载配置」走同一条重读路径，应答里带 `warnings`、`service_restart`、
+`tray_restart` 三个字段；CLI 把警告与「何时生效」写到 stderr。
 
 ## 14. 配置 `tray.yml`
 
@@ -293,6 +298,25 @@ logs:
 实例级状态（令牌缓存、日志）在 `%LOCALAPPDATA%\dsh-tray\<hash>\`，`<hash>` 由实际
 `DSH_HOME + profile` 的稳定 FNV-1a 哈希产生；`update.json` 是全局的。
 配置文件接受 UTF-8 BOM（记事本保存的 `tray.yml` 不会因此整份失效）。
+
+### 14.1 重载语义
+
+菜单「更多 → 重载配置」与控制面 `reload` 都会重读**同一份**已解析的配置文件（不重新
+判断 exe 同目录 / `%APPDATA%` 的优先级），按改动分成三档：
+
+| 档位 | 字段 | 行为 |
+|---|---|---|
+| 立即生效 | `ui.locale`、`ui.dark_menu`、`update.*`、`restart.*`、`logs.*`、`dsh.allow_external` | 更新内存配置；语言/主题/图标/更新目标/日志轮转/重启策略/外部实例认领立刻跟着变 |
+| 下次启动生效 | `dsh.command`、`dsh.node`、`dsh.port`、`dsh.args`、`dsh.start_timeout_ms` | 写入内存；运行中的子进程不动，下次 `start`/`restart` 用新值 |
+| 需重启托盘 | `dsh.home`、`dsh.profile` | 不改内存中的这两个值（它们决定互斥名、控制面管道、令牌缓存/日志目录），只提示重启托盘 |
+
+`dsh.auto_start` 与 `ui.open_on_start` 也只在托盘启动时读取，重载不会触发启动或打开。
+读取失败（文件被删/权限）时保留当前配置并报错，不退回默认值；解析警告替换「关于」里的
+旧列表。重载从不自动重启服务：重启会中断会话，是否重启由用户点「重启服务」决定。
+
+控制面 `reload` 与菜单的差别只在 identity 字段：CLI 启动时按**当前文件**计算管道名，
+改了 `dsh.home` / `dsh.profile` 后它会算出新管道、连不上旧托盘；这种情况用菜单重载，
+或直接重启托盘。
 
 ## 15. 更新渠道（P2）
 
@@ -342,6 +366,7 @@ logs:
 ## 19. 测试
 
 - `settings` 解析：默认值、嵌套、引号、内联列表、注释、BOM、ui.mode warning。
+- 配置重载：按字段分档（立即生效 / 下次启动 / 需重启托盘），identity 保持旧值。
 - `target`：profile 默认、dshvm 指针、DSH_HOME 覆盖。
 - `server`：URL 行解析、脱敏、端口顺延、运行中日志轮转、重启窗口判定。
 - `discover`：两种 bin.js 布局、`--profile web` / `--profile=web`、监听地址过滤、401 指纹。

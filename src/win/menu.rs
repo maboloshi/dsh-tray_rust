@@ -18,6 +18,7 @@ pub enum Action {
     OpenLog,
     OpenLogFolder,
     ToggleAutostart,
+    Reload,
     OpenConfig,
     OpenDshHome,
     UseVersion(usize),
@@ -96,6 +97,7 @@ impl Menu {
         menu.separator();
 
         let more = menu.submenu(strings.more_menu);
+        menu.item(more, strings.reload_config, Action::Reload, true);
         menu.item(more, strings.open_config, Action::OpenConfig, true);
         menu.item(more, strings.open_dsh_home, Action::OpenDshHome, true);
 
