@@ -53,7 +53,14 @@ dsh:
   allow_external: false
 ui:
   locale: ""           # 空 = 跟随系统
+update:
+  registry: https://registry.npmjs.org   # 只接受 https；国内可换 https://registry.npmmirror.com
+  proxy: auto                            # auto | direct | http://127.0.0.1:7890
 ```
+
+「检查更新」直接用 WinHTTP 连 `update.registry` 的 `/-/package/@deepseek-ai/dsh/dist-tags`，
+**不读** npm 自己的 `.npmrc`；安装更新时同一个源和代理会以 `npm_config_*` 环境变量传给
+dshvm→npm。缓存按源隔离：换了源，旧的 24h 缓存自动作废。
 
 `dsh.allow_external` 默认 `false`：托盘只托管自己启动的 dsh。端口上已有别人启动的 dsh
 时不接管，状态显示为「外部实例（未接管）」（不是启动失败），「打开 Web UI」仍然可用——

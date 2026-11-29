@@ -33,3 +33,9 @@ logs:
 
 update:
   channel: latest       # latest | next | newest | pinned
+  # npm 源，只接受 https://。国内可用 https://registry.npmmirror.com
+  # （镜像可能滞后于 npmjs，且安装的包也来自该源）
+  registry: https://registry.npmjs.org
+  # auto = 跟随系统代理；direct = 直连；或 http://127.0.0.1:7890
+  # （WinHTTP 不支持 socks5，填 socks5:// 会被拒绝并告警）
+  proxy: auto

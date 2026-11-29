@@ -1,5 +1,8 @@
 //! UI strings: Simplified Chinese and English.
 
+use crate::dsh::update::UpdateError;
+use crate::settings::Proxy;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
     Zh,
@@ -247,6 +250,148 @@ pub fn t(lang: Lang) -> &'static T {
     }
 }
 
+/// How the configured proxy is described in dialogs.
+pub fn proxy_label(lang: Lang, proxy: &Proxy) -> String {
+    match (lang, proxy) {
+        (Lang::Zh, Proxy::Auto) => "auto（跟随系统代理）".to_string(),
+        (Lang::Zh, Proxy::Direct) => "direct（直连）".to_string(),
+        (Lang::Zh, Proxy::Named(url)) => format!("自定义（{url}）"),
+        (Lang::En, Proxy::Auto) => "auto (system proxy)".to_string(),
+        (Lang::En, Proxy::Direct) => "direct (no proxy)".to_string(),
+        (Lang::En, Proxy::Named(url)) => format!("custom ({url})"),
+    }
+}
+
+/// A named cause for the `ERROR_WINHTTP_*` codes worth explaining. Unknown
+/// codes stay unnamed instead of guessing.
+fn winhttp_cause(lang: Lang, code: u32) -> Option<&'static str> {
+    let zh = matches!(lang, Lang::Zh);
+    match code {
+        12_007 => Some(if zh {
+            "域名解析失败"
+        } else {
+            "the name could not be resolved"
+        }),
+        12_002 => Some(if zh {
+            "连接超时，可能被防火墙或代理拦截"
+        } else {
+            "the connection timed out"
+        }),
+        12_029 => Some(if zh {
+            "连接被拒绝或网络不可达；常见原因是 IPv6 不通，或代理没生效"
+        } else {
+            "connection refused or unreachable; a broken IPv6 route or a proxy that is not running looks like this"
+        }),
+        12_157 => Some(if zh {
+            "TLS 安全通道失败"
+        } else {
+            "the TLS secure channel failed"
+        }),
+        12_175 => Some(if zh {
+            "TLS 证书校验失败"
+        } else {
+            "TLS certificate validation failed"
+        }),
+        _ => None,
+    }
+}
+
+fn staged(lang: Lang, code: u32, prefix_zh: &str, prefix_en: &str) -> String {
+    let cause = winhttp_cause(lang, code);
+    match (lang, cause) {
+        (Lang::Zh, Some(cause)) => format!("{prefix_zh}（错误 {code}：{cause}）。"),
+        (Lang::Zh, None) => format!("{prefix_zh}（错误 {code}）。"),
+        (Lang::En, Some(cause)) => format!("{prefix_en} (error {code}: {cause})."),
+        (Lang::En, None) => format!("{prefix_en} (error {code})."),
+    }
+}
+
+/// The body of the "update check failed" dialog: what failed, which source and
+/// proxy were in use, and where to change them.
+pub fn update_failure(lang: Lang, error: &UpdateError, registry: &str, proxy: &str) -> String {
+    let zh = matches!(lang, Lang::Zh);
+    let detail = match error {
+        UpdateError::InvalidRegistry(url) => {
+            if zh {
+                format!(
+                    "更新源地址无效：{url}\n\
+                     update.registry 只接受 https:// 地址，例如 https://registry.npmjs.org。"
+                )
+            } else {
+                format!(
+                    "Invalid update source: {url}\n\
+                     update.registry accepts https:// URLs only, for example https://registry.npmjs.org."
+                )
+            }
+        }
+        UpdateError::Session(code) => staged(
+            lang,
+            *code,
+            "无法初始化 WinHTTP 会话",
+            "Could not start the WinHTTP session",
+        ),
+        UpdateError::Connect(code) => staged(
+            lang,
+            *code,
+            &format!("无法连接更新源 {registry}"),
+            &format!("Could not connect to the update source {registry}"),
+        ),
+        UpdateError::Request(code) => staged(
+            lang,
+            *code,
+            "无法创建 HTTP 请求",
+            "Could not create the HTTP request",
+        ),
+        UpdateError::Send(code) => staged(
+            lang,
+            *code,
+            "无法发送请求",
+            "Could not send the request",
+        ),
+        UpdateError::Receive(code) => staged(
+            lang,
+            *code,
+            "已连接但没收到响应",
+            "Connected, but no response arrived",
+        ),
+        UpdateError::Status(code) => {
+            if zh {
+                format!("更新源返回 HTTP {code}。")
+            } else {
+                format!("The update source answered HTTP {code}.")
+            }
+        }
+        UpdateError::Body => (if zh {
+            "更新源返回的数据无法解析。"
+        } else {
+            "The update source returned data that could not be parsed."
+        })
+        .to_string(),
+        UpdateError::Tags => (if zh {
+            "更新源没有返回 dist-tags；该源可能不支持 /-/package/<包名>/dist-tags 端点。"
+        } else {
+            "The update source returned no dist-tags; it may not support the /-/package/<name>/dist-tags endpoint."
+        })
+        .to_string(),
+    };
+    let footer = if zh {
+        format!(
+            "当前源：{registry}\n\
+             代理策略：{proxy}\n\
+             可在 tray.yml 里改 update.registry（如 https://registry.npmmirror.com）\
+             或 update.proxy（如 http://127.0.0.1:7890），改完重启托盘。"
+        )
+    } else {
+        format!(
+            "Source: {registry}\n\
+             Proxy: {proxy}\n\
+             Change update.registry (e.g. https://registry.npmmirror.com) or update.proxy \
+             (e.g. http://127.0.0.1:7890) in tray.yml, then restart the tray."
+        )
+    };
+    format!("{detail}\n{footer}")
+}
+
 /// A port the tray cannot use: a one-line `summary` for the status line and
 /// tooltip, plus the full `hint` for dialogs and wrapped menu rows.
 pub struct Blocked {
@@ -311,4 +456,45 @@ fn system_is_chinese() -> bool {
     // Primary language id 0x04 is Chinese (any script/region).
     let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
     id & 0x3ff == 0x04
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_failures_name_the_source_the_code_and_a_cause() {
+        let proxy = proxy_label(Lang::Zh, &Proxy::Auto);
+        let text = update_failure(
+            Lang::Zh,
+            &UpdateError::Connect(12_029),
+            "https://registry.npmjs.org",
+            &proxy,
+        );
+        assert!(text.contains("registry.npmjs.org"), "{text}");
+        assert!(text.contains("12029"), "{text}");
+        assert!(text.contains("IPv6"), "{text}");
+        assert!(text.contains("update.registry"), "{text}");
+
+        let proxy = proxy_label(Lang::En, &Proxy::Named("http://127.0.0.1:7890".into()));
+        let text = update_failure(
+            Lang::En,
+            &UpdateError::Status(404),
+            "https://mirror.test",
+            &proxy,
+        );
+        assert!(text.contains("HTTP 404"), "{text}");
+        assert!(text.contains("127.0.0.1:7890"), "{text}");
+    }
+
+    #[test]
+    fn invalid_registries_point_at_the_https_requirement() {
+        let text = update_failure(
+            Lang::En,
+            &UpdateError::InvalidRegistry("http://mirror.test".into()),
+            "http://mirror.test",
+            "auto (system proxy)",
+        );
+        assert!(text.contains("https://"), "{text}");
+    }
 }

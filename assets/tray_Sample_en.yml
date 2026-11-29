@@ -34,3 +34,9 @@ logs:
 
 update:
   channel: latest       # latest | next | newest | pinned
+  # npm registry, https:// only. In mainland China try https://registry.npmmirror.com
+  # (a mirror may lag behind npmjs, and the installed package comes from it).
+  registry: https://registry.npmjs.org
+  # auto = follow the system proxy; direct = no proxy; or http://127.0.0.1:7890
+  # (WinHTTP has no SOCKS support, so socks5:// is rejected).
+  proxy: auto

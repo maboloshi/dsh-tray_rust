@@ -92,7 +92,26 @@ pub enum UpdateChannel {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Update {
     pub channel: UpdateChannel,
+    /// npm registry base URL, `https://` only. See [`DEFAULT_REGISTRY`].
+    pub registry: String,
+    pub proxy: Proxy,
 }
+
+/// How the update check reaches the registry, and what npm is told when an
+/// update is installed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Proxy {
+    /// Follow the system proxy. The default, and what the tray always did.
+    Auto,
+    /// Never use a proxy.
+    Direct,
+    /// An HTTP proxy as `http://host:port`. WinHTTP has no SOCKS support, so
+    /// `socks5://` values are rejected while parsing.
+    Named(String),
+}
+
+/// The official registry; `update.registry` defaults to it.
+pub const DEFAULT_REGISTRY: &str = "https://registry.npmjs.org";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -124,6 +143,8 @@ impl Default for Settings {
             },
             update: Update {
                 channel: UpdateChannel::Latest,
+                registry: DEFAULT_REGISTRY.to_string(),
+                proxy: Proxy::Auto,
             },
         }
     }
@@ -302,6 +323,20 @@ fn apply(
                     }
                 };
             }
+            "registry" => match parse_registry(value) {
+                Some(url) => settings.update.registry = url,
+                None => warnings.push(format!(
+                    "update.registry: expected an https:// base URL, got {value:?}; keeping {}",
+                    settings.update.registry
+                )),
+            },
+            "proxy" => match parse_proxy(value) {
+                Some(proxy) => settings.update.proxy = proxy,
+                None => warnings.push(format!(
+                    "update.proxy: expected auto, direct or http://host:port, got {value:?}; \
+                     keeping the previous value"
+                )),
+            },
             _ => warnings.push(format!("unknown key update.{key}")),
         },
         other => warnings.push(format!("unknown section {other:?}")),
@@ -360,6 +395,54 @@ fn parse_u64(value: &str) -> Option<u64> {
     scalar(value).parse::<u64>().ok()
 }
 
+/// `update.registry`: an `https://` base URL, stored without a trailing slash.
+fn parse_registry(value: &str) -> Option<String> {
+    let url = scalar(value);
+    let lowered = url.to_ascii_lowercase();
+    let rest = lowered.strip_prefix("https://")?.trim_end_matches('/');
+    if rest.is_empty() || rest.starts_with('/') || rest.contains(char::is_whitespace) {
+        return None;
+    }
+    // Keep the user's casing; only the scheme is case-insensitive.
+    Some(format!(
+        "https://{}",
+        url["https://".len()..].trim_end_matches('/')
+    ))
+}
+
+/// `update.proxy`: `auto`, `direct`, or an HTTP proxy written as
+/// `http://host:port` / `host:port`. WinHTTP cannot do SOCKS.
+fn parse_proxy(value: &str) -> Option<Proxy> {
+    let text = scalar(value);
+    if text.is_empty() {
+        return Some(Proxy::Auto);
+    }
+    let lowered = text.to_ascii_lowercase();
+    match lowered.as_str() {
+        "auto" | "system" => return Some(Proxy::Auto),
+        "direct" | "none" | "off" => return Some(Proxy::Direct),
+        _ => {}
+    }
+    if lowered.contains("://") && !lowered.starts_with("http://") {
+        return None;
+    }
+    let offset = if lowered.starts_with("http://") {
+        "http://".len()
+    } else {
+        0
+    };
+    let (host, port) = text[offset..].trim_end_matches('/').rsplit_once(':')?;
+    if host.is_empty()
+        || host.contains('@')
+        || host.contains('/')
+        || host.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    let port: u16 = port.parse().ok().filter(|port| *port > 0)?;
+    Some(Proxy::Named(format!("http://{host}:{port}")))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::i18n::Lang;
@@ -372,6 +455,51 @@ mod tests {
             let (settings, warnings) = parse_str(sample_config(lang));
             assert!(warnings.is_empty(), "{warnings:?}");
             assert_eq!(settings, Settings::default());
+        }
+    }
+
+    #[test]
+    fn registry_is_https_and_normalized() {
+        let (settings, warnings) =
+            parse_str("update:\n  registry: \"https://registry.npmmirror.com/\"\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(settings.update.registry, "https://registry.npmmirror.com");
+
+        for value in ["http://mirror.example", "ftp://mirror.example", "\"\""] {
+            let (settings, warnings) = parse_str(&format!("update:\n  registry: {value}\n"));
+            assert_eq!(settings.update.registry, DEFAULT_REGISTRY, "{value}");
+            assert_eq!(warnings.len(), 1, "{value}");
+        }
+    }
+
+    #[test]
+    fn proxy_accepts_auto_direct_and_http_authorities() {
+        for value in [
+            "auto",
+            "direct",
+            "none",
+            "http://127.0.0.1:7890",
+            "127.0.0.1:7890",
+        ] {
+            let (settings, warnings) = parse_str(&format!("update:\n  proxy: \"{value}\"\n"));
+            assert!(warnings.is_empty(), "{value}: {warnings:?}");
+        }
+
+        let (settings, _) = parse_str("update:\n  proxy: \"127.0.0.1:7890\"\n");
+        assert_eq!(
+            settings.update.proxy,
+            Proxy::Named("http://127.0.0.1:7890".to_string())
+        );
+
+        for value in [
+            "socks5://127.0.0.1:7890",
+            "https://127.0.0.1:7890",
+            "127.0.0.1",
+            ":7890",
+        ] {
+            let (settings, warnings) = parse_str(&format!("update:\n  proxy: \"{value}\"\n"));
+            assert_eq!(settings.update.proxy, Proxy::Auto, "{value}");
+            assert_eq!(warnings.len(), 1, "{value}");
         }
     }
 

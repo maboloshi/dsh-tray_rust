@@ -33,7 +33,7 @@ const TOKEN_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 const CONFLICT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 enum UpdateEvent {
-    Checked(Result<update::CachedTags, String>),
+    Checked(Result<update::CachedTags, update::UpdateError>),
     Installed {
         version: String,
         result: Result<(), String>,
@@ -147,7 +147,7 @@ impl App {
         let update_tags = if settings.update.channel == UpdateChannel::Pinned {
             None
         } else {
-            update::load_cache()
+            update::load_cache(&settings.update.registry)
                 .filter(update::is_fresh)
                 .map(|cached| cached.tags)
         };
@@ -805,8 +805,10 @@ impl App {
         self.update_checking = true;
         let events = Arc::clone(&self.update_events);
         let hwnd = self.hwnd as isize;
+        let registry = self.settings.update.registry.clone();
+        let proxy = self.settings.update.proxy.clone();
         std::thread::spawn(move || {
-            let result = update::check();
+            let result = update::check(&registry, &proxy);
             if let Ok(mut slot) = events.lock() {
                 *slot = Some(UpdateEvent::Checked(result));
             }
@@ -830,8 +832,10 @@ impl App {
         let events = Arc::clone(&self.update_events);
         let log = self.paths.update_log();
         let hwnd = self.hwnd as isize;
+        let registry = self.settings.update.registry.clone();
+        let proxy = self.settings.update.proxy.clone();
         std::thread::spawn(move || {
-            let result = update::install_and_switch(&dshvm, &version, &log);
+            let result = update::install_and_switch(&dshvm, &version, &registry, &proxy, &log);
             if let Ok(mut slot) = events.lock() {
                 *slot = Some(UpdateEvent::Installed { version, result });
             }
@@ -866,7 +870,10 @@ impl App {
             }
             UpdateEvent::Checked(Err(error)) => {
                 self.update_checking = false;
-                win::warning(&format!("{}\n\n{error}", strings.check_failed));
+                let proxy = i18n::proxy_label(self.lang, &self.settings.update.proxy);
+                let body =
+                    i18n::update_failure(self.lang, &error, &self.settings.update.registry, &proxy);
+                win::warning(&format!("{}\n\n{body}", strings.check_failed));
             }
             UpdateEvent::Installed { version, result } => {
                 self.update_installing = false;

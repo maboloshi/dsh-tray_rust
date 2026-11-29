@@ -298,7 +298,15 @@ logs:
 
 - `update.channel: latest | next | newest | pinned`，默认 `latest`。
 - `newest` 在 `latest` / `next` / `alpha` 三个 dist-tag 里取最高 semver（含 alpha）。
-- 检查 `https://registry.npmjs.org/-/package/@deepseek-ai/dsh/dist-tags`，24h 缓存。
+- `update.registry`：npm 源，只接受 `https://`，默认 `https://registry.npmjs.org`；
+  国内可换 `https://registry.npmmirror.com`。检查直接打该源的
+  `/-/package/@deepseek-ai/dsh/dist-tags`（与 `npm dist-tag ls` 同一端点），不读 `.npmrc`。
+- `update.proxy`：`auto`（跟随系统代理，默认）/ `direct` / `http://host:port`；
+  WinHTTP 没有 SOCKS 支持，`socks5://` 在解析时告警并回退。
+- 24h 缓存 `update.json` 记录来源源，换源后旧缓存作废，避免拿别的源的结果当最新。
+- 安装更新时把 `npm_config_registry`（以及具名代理的 `npm_config_proxy` /
+  `npm_config_https_proxy`）注入 `dshvm` 子进程，dshvm 内部就是 `npm view` / `npm install`。
+- 失败按阶段（会话/连接/请求/发送/响应/状态码/解析）报错，带 Win32 错误码与源、代理策略。
 - 应用：`dshvm install <version>` → `dshvm use <version>` → 重启；只升不降，回退走版本菜单。
 
 ## 16. 技术选型
