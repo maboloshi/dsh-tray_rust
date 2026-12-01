@@ -153,9 +153,26 @@ fn icon_data(hwnd: HWND, icon: HICON, tooltip: &str) -> NOTIFYICONDATAW {
     data.hIcon = icon;
     // `szTip` is a fixed 128-unit buffer that the shell expects to be NUL
     // terminated, so truncate by UTF-16 units and leave room for the terminator.
-    let tip: Vec<u16> = tooltip.encode_utf16().take(data.szTip.len() - 1).collect();
+    let tip = fit_tip(tooltip, data.szTip.len() - 1);
     data.szTip[..tip.len()].copy_from_slice(&tip);
     data
+}
+
+/// Fit the hover text into the shell's fixed `szTip` buffer. A cut is marked
+/// with `…` and never splits a surrogate pair, so an unexpectedly long line
+/// ends visibly instead of mid-word.
+fn fit_tip(text: &str, limit: usize) -> Vec<u16> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.len() <= limit {
+        return units;
+    }
+    let mut cut = limit.saturating_sub(1);
+    while cut > 0 && (0xD800..0xDC00).contains(&units[cut - 1]) {
+        cut -= 1;
+    }
+    let mut tip = units[..cut].to_vec();
+    tip.push(0x2026);
+    tip
 }
 
 /// Values `SetPreferredAppMode` accepts. The enum is undocumented and uxtheme
@@ -391,5 +408,29 @@ mod tests {
         // what opened two browser tabs.
         assert_eq!(tray_action(WM_LBUTTONUP), TrayAction::Ignore);
         assert_eq!(tray_action(WM_RBUTTONUP), TrayAction::Ignore);
+    }
+
+    #[test]
+    fn a_short_tooltip_is_untouched() {
+        let tip = fit_tip("DSH · running", 127);
+        assert_eq!(String::from_utf16(&tip).unwrap(), "DSH · running");
+    }
+
+    #[test]
+    fn a_long_tooltip_ends_with_an_ellipsis_inside_the_buffer() {
+        let text = "汉".repeat(200);
+        let tip = fit_tip(&text, 127);
+        assert_eq!(tip.len(), 127);
+        assert_eq!(tip.last(), Some(&0x2026));
+    }
+
+    #[test]
+    fn a_cut_never_splits_a_surrogate_pair() {
+        // "🐳" is one char outside the BMP: two UTF-16 units.
+        let text = format!("{}{}", "a".repeat(10), "🐳".repeat(10));
+        let tip = fit_tip(&text, 12);
+        let text = String::from_utf16(&tip).unwrap();
+        assert!(text.ends_with('…'), "{text}");
+        assert!(!text.chars().any(|ch| ch == '\u{FFFD}'), "{text}");
     }
 }

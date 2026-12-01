@@ -785,7 +785,16 @@ impl App {
 
     /// The wrapped explanation shown under the status line in the menu.
     pub fn failure_hint(&self) -> Option<&str> {
-        self.failure_hint.as_deref()
+        if let Some(hint) = self.failure_hint.as_deref() {
+            return Some(hint);
+        }
+        // A plain start failure carries no port-conflict hint of its own: use
+        // the recorded reason so the menu can wrap it instead of stretching one
+        // row across the screen.
+        if self.server.state() == ServerState::Failed {
+            return self.server.last_error();
+        }
+        None
     }
 
     pub fn stop(&mut self) {
@@ -1326,16 +1335,13 @@ impl App {
     pub fn status_line(&self) -> String {
         let label = self.state_label();
         let version = self.server.version().unwrap_or(i18n::t(self.lang).unknown);
-        let mut line = format!(
+        // One short row: a failure's reason is not appended here, it is shown
+        // on wrapped explanation rows under this line (see `failure_hint`).
+        format!(
             "DSH · {label} · {} · {version} · :{}",
             self.server.profile(),
             self.server.port()
-        );
-        if let Some(error) = self.server.last_error() {
-            line.push_str(" · ");
-            line.push_str(error);
-        }
-        line
+        )
     }
 
     fn tooltip(&self) -> String {
@@ -1359,12 +1365,8 @@ impl App {
             text.push_str(" · ");
             text.push_str(i18n::t(self.lang).no_token);
         }
-        if self.server.state() == ServerState::Failed {
-            if let Some(error) = self.server.last_error() {
-                text.push_str(" · ");
-                text.push_str(error);
-            }
-        }
+        // The reason is deliberately left out: the tooltip is one unwrapped
+        // shell line, and the menu already explains the state on wrapped rows.
         text
     }
 

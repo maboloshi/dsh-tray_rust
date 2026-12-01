@@ -48,12 +48,9 @@ impl Menu {
         let strings = i18n::t(app.lang);
         let state = app.server.state();
 
-        menu.disabled(&app.status_line());
+        menu.explanation(&app.status_line());
         if let Some(hint) = app.failure_hint() {
-            // A menu item cannot wrap, so a long explanation becomes rows.
-            for row in wrap_hint(hint) {
-                menu.disabled(&row);
-            }
+            menu.explanation(hint);
         }
         menu.separator();
         menu.item(menu.root, strings.open_ui, Action::Open, true);
@@ -85,7 +82,7 @@ impl Menu {
             } else {
                 strings.external_readonly
             };
-            menu.disabled(text);
+            menu.explanation(text);
         }
         menu.separator();
 
@@ -172,7 +169,7 @@ impl Menu {
             // Hiding removes the icon, so say how to get it back next to the
             // action itself: a balloon would die together with the icon.
             menu.separator_at(exit);
-            menu.disabled_at(exit, strings.exit_keep_hint);
+            menu.explanation_at(exit, strings.exit_keep_hint);
         }
 
         Some(menu)
@@ -202,8 +199,16 @@ impl Menu {
         }
     }
 
-    fn disabled(&mut self, text: &str) {
-        self.disabled_at(self.root, text);
+    /// A disabled note row under the root menu. A menu item cannot wrap, so a
+    /// long explanation becomes several rows.
+    fn explanation(&mut self, text: &str) {
+        self.explanation_at(self.root, text);
+    }
+
+    fn explanation_at(&mut self, target: HMENU, text: &str) {
+        for row in wrap_hint(text) {
+            self.disabled_at(target, &row);
+        }
     }
 
     fn disabled_at(&mut self, target: HMENU, text: &str) {
@@ -324,14 +329,24 @@ fn exit_plan(state: crate::state::ServerState) -> ExitPlan {
 /// Menu width budget for one explanation row, in columns of the menu font.
 const HINT_COLUMNS: usize = 56;
 
-/// Split an explanation into menu-sized rows. Breaks prefer `；`/`;` and fall
-/// back to a hard column break; CJK and other non-ASCII characters count as two
-/// columns, matching the proportional menu font.
+/// Split an explanation into menu-sized rows. An explicit `\n` starts a new
+/// row; otherwise breaks prefer `；`/`;` and fall back to a hard column break.
+/// CJK and other non-ASCII characters count as two columns, matching the
+/// proportional menu font.
 fn wrap_hint(text: &str) -> Vec<String> {
     let mut rows = Vec::new();
     let mut row = String::new();
     let mut columns = 0usize;
     for ch in text.chars() {
+        if matches!(ch, '\n' | '\r') {
+            let trimmed = row.trim();
+            if !trimmed.is_empty() {
+                rows.push(trimmed.to_string());
+            }
+            row.clear();
+            columns = 0;
+            continue;
+        }
         let width = if ch.is_ascii() { 1 } else { 2 };
         if columns + width > HINT_COLUMNS && !row.is_empty() {
             rows.push(row.trim_end().to_string());
@@ -393,5 +408,17 @@ mod tests {
                 .all(|row| row.chars().count() <= HINT_COLUMNS / 2)
         );
         assert_eq!(rows.concat(), cjk);
+    }
+
+    #[test]
+    fn an_explicit_newline_starts_a_new_row() {
+        // `err_spawn_failed` puts a blank line between the cause and the fix,
+        // and a menu item must not carry that newline itself.
+        assert_eq!(
+            wrap_hint("cannot start dsh\n\ncheck dsh.command"),
+            vec!["cannot start dsh", "check dsh.command"]
+        );
+        assert!(wrap_hint("a\r\nb").iter().all(|row| !row.contains('\n')));
+        assert!(wrap_hint("\n\n").is_empty());
     }
 }
