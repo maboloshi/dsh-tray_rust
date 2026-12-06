@@ -132,11 +132,13 @@ src/
 4. 创建 Job Object（`KILL_ON_JOB_CLOSE`），`AssignProcessToJobObject`。
 5. 读线程逐行落日志（运行中按 `logs.max_bytes` / `logs.keep` 轮转，token URL 脱敏），
    解析 `dsh web: ` 行得到 token URL（只在内存 + DPAPI 缓存）。
-6. 端口就绪 / URL 出现后进入 Running。
+6. 端口就绪即进入 Running；带 token 的 URL 由读线程随后补上（`dsh web` 在插件
+   loader 结算后才打印，可能晚于端口就绪）。
 
 托盘启动时按 `dsh.auto_start`（默认 true）尝试拉起服务；`ui.open_on_start`（默认 true）
 在服务可用后打开 Web UI。自动启动失败只更新图标和菜单提示，不弹阻塞对话框；用户主动
-「启动服务」失败才弹窗。
+「启动服务」失败才弹窗。「打开 Web UI」的等待从**就绪时刻**起算（2s 宽限），先等 token
+URL，迟到或始终不来才回落裸地址——固定从点击起算会在冷启动时让首次打开拿到 401 裸地址。
 
 停止：
 

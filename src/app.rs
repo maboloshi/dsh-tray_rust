@@ -28,6 +28,10 @@ const TIMER_ID: usize = 1;
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(3);
 /// How often to retry the bridge/DPAPI token for a running instance without one.
 const TOKEN_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+/// How long a freshly ready service may still be about to print its token URL
+/// before the browser falls back to the bare origin. `dsh web` prints that line
+/// only after its plugin loader settles, which trails the listening port.
+const OPEN_TOKEN_GRACE: Duration = Duration::from_secs(2);
 /// Retry a failed fingerprint after this long; the first probe may have raced a
 /// still-starting service.
 const CONFLICT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
@@ -120,7 +124,9 @@ pub struct App {
     icon_state: Option<(IconState, bool)>,
     pub autostart: bool,
     pending_open: bool,
-    pending_open_at: Option<Instant>,
+    /// When the service most recently became ready (`Running` / `External`).
+    /// `pending_open` measures its token wait from here, not from the click.
+    ready_since: Option<Instant>,
     last_discovery: Instant,
     last_tooltip_refresh: Instant,
     discovery_running: bool,
@@ -168,6 +174,17 @@ pub fn instance_name(settings: &Settings) -> String {
 /// available, otherwise the bare origin the browser may already be signed in to.
 fn external_web_url(token: Option<String>, port: u16) -> String {
     token.unwrap_or_else(|| format!("http://127.0.0.1:{port}"))
+}
+
+/// Whether the browser should wait a moment longer: a service that just became
+/// ready may still be about to print its authenticated URL, and `dsh` prints it
+/// only after its plugin loader settles — the listening port runs ahead.
+///
+/// A token that already arrived, or one that never arrives (a long-running
+/// instance, `--print-url` off), must not add delay, so the wait is bounded and
+/// starts at readiness.
+fn opening_waits_for_token(has_token: bool, ready_since: Option<Instant>, now: Instant) -> bool {
+    !has_token && ready_since.is_some_and(|at| now.saturating_duration_since(at) < OPEN_TOKEN_GRACE)
 }
 
 pub fn run(
@@ -220,7 +237,7 @@ impl App {
             icon_state: None,
             autostart: false,
             pending_open: false,
-            pending_open_at: None,
+            ready_since: None,
             last_discovery: Instant::now(),
             last_tooltip_refresh: Instant::now(),
             discovery_running: false,
@@ -282,6 +299,11 @@ impl App {
         let before = self.server.state();
         self.server.poll();
         let after = self.server.state();
+        if matches!(after, ServerState::Running | ServerState::External) {
+            self.ready_since.get_or_insert_with(Instant::now);
+        } else {
+            self.ready_since = None;
+        }
         if before != after {
             self.refresh_icon(false);
         }
@@ -315,10 +337,7 @@ impl App {
         if self.pending_open
             && !self.hidden
             && matches!(after, ServerState::Running | ServerState::External)
-            && (self.server.has_token()
-                || self
-                    .pending_open_at
-                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(2)))
+            && !opening_waits_for_token(self.server.has_token(), self.ready_since, Instant::now())
         {
             self.cancel_open();
             self.open_now();
@@ -481,7 +500,19 @@ impl App {
 
     pub fn open_ui(&mut self) {
         match self.server.state() {
-            ServerState::Running => self.open_now(),
+            ServerState::Running => {
+                // A click that lands between "port up" and "token line" must not
+                // hand the browser a bare 401 URL.
+                if opening_waits_for_token(
+                    self.server.has_token(),
+                    self.ready_since,
+                    Instant::now(),
+                ) {
+                    self.request_open();
+                } else {
+                    self.open_now();
+                }
+            }
             ServerState::External => {
                 if !self.server.has_token() {
                     win::warning(i18n::t(self.lang).external_open_hint);
@@ -514,19 +545,17 @@ impl App {
         }
     }
 
-    /// Ask for the Web UI to be opened once the service is usable. The short
-    /// grace period lets the token line arrive before the browser opens a bare
-    /// 401 URL.
+    /// Ask for the Web UI to be opened once the service is usable. The wait is
+    /// measured from readiness, not from this request: a cold start outlasts any
+    /// fixed delay, and the token line arrives only after the port is up.
     fn request_open(&mut self) {
         if !self.pending_open {
             self.pending_open = true;
-            self.pending_open_at = Some(Instant::now());
         }
     }
 
     fn cancel_open(&mut self) {
         self.pending_open = false;
-        self.pending_open_at = None;
     }
 
     /// Open a dsh the tray does not own, looking its token up on demand. False
@@ -1428,6 +1457,28 @@ mod tests {
             "http://127.0.0.1:3080/?token=t"
         );
         assert_eq!(external_web_url(None, 3080), "http://127.0.0.1:3080");
+    }
+
+    #[test]
+    fn opening_waits_only_for_a_freshly_ready_service_without_a_token() {
+        let now = Instant::now();
+        let fresh = Some(now);
+        let at_grace = now
+            .checked_sub(OPEN_TOKEN_GRACE)
+            .expect("instant arithmetic");
+        let older = now
+            .checked_sub(OPEN_TOKEN_GRACE * 2)
+            .expect("instant arithmetic");
+
+        // Port up, token line still in flight: hold the browser back.
+        assert!(opening_waits_for_token(false, fresh, now));
+        // The token arrived: open immediately.
+        assert!(!opening_waits_for_token(true, fresh, now));
+        // Ready for the whole grace, still no token: do not wait.
+        assert!(!opening_waits_for_token(false, Some(at_grace), now));
+        assert!(!opening_waits_for_token(false, Some(older), now));
+        // No readiness observed yet (defensive): do not wait.
+        assert!(!opening_waits_for_token(false, None, now));
     }
 
     #[test]
