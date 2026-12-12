@@ -1,6 +1,6 @@
 {
   "name": "dsh-tray-bridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Serves the DSH web login token to the dsh-tray Windows tray over a local named pipe.",
@@ -27,7 +27,7 @@
   },
   "engines": {
     "node": ">=20",
-    "dsh": ">=0.2.0-rc.1 <0.3.0-0"
+    "dsh": ">=0.2.0-rc.1 <0.4.0-0"
   },
   "scripts": {
     "test": "node --test test/"

@@ -15,6 +15,14 @@ dsh plugin --profile web add <path to this directory>
 The package declares `dsh.bundle.patch`, so `dsh plugin` adds it to
 `dsh.profile.bundles`. Restart the service afterwards.
 
+## Compatibility
+
+`engines.dsh` accepts `>=0.2.0-rc.1 <0.4.0-0`. The bridge was re-checked against
+`dsh 0.3.0-alpha.1`: `webApp.getAdvertisedUrl()`, the
+`webserver/entry-url` emit, and `webServer.port` are unchanged, so the host
+adapter needs no API changes. `0.3.0-alpha.1` also enforces `engines.dsh` on
+install, which is why the upper bound now admits `0.3.x`.
+
 ## Contract
 
 ```

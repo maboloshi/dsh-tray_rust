@@ -216,6 +216,7 @@ github:maboloshi/dsh-tray_rust#path:/bridge
 ```
 
 插件只读、只回答当前会话的登录链接，不联网、不落盘 token；协议见 [bridge/README.md](bridge/README.md)。
+已适配 dsh 0.3.0-alpha.1：n`engines.dsh` 接受 `>=0.2.0-rc.1 <0.4.0-0`，0.2.x 与 0.3.x 均可安装。
 托盘发现外部实例时先问桥接、再回退令牌缓存，都拿不到就打开裸地址。
 
 ## 安全与隐私
