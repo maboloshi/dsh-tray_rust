@@ -32,7 +32,7 @@
 `dsh-tray-vX.Y.Z-win-x64.zip`，解压后把 `dsh-tray.exe` 放到任意可写目录，双击运行；
 不需要管理员权限。压缩包里的 `tray.yml` 是示例配置，可以照它修改，也可以直接删掉改用内置默认值。
 
-首个发布标记为预发布（Pre-release），仍在收集反馈；遇到问题请到
+当前版本仍标记为预发布（Pre-release），仍在收集反馈；遇到问题请到
 [Issues](https://github.com/maboloshi/dsh-tray_rust/issues) 反馈。每个版本都附带
 `SHA256SUMS.txt`，可用 `Get-FileHash .\dsh-tray-vX.Y.Z-win-x64.zip -Algorithm SHA256` 校验。
 
