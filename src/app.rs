@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GetSystemMetrics, SM_CXSMICON, SetTimer,
 };
@@ -23,6 +24,13 @@ use crate::settings::{Settings, UpdateChannel};
 use crate::state::ServerState;
 use crate::win;
 use crate::win::menu::{self, Action};
+
+#[link(name = "imm32")]
+unsafe extern "system" {
+    /// `TRUE` on success. Disables the IME for one thread; call it before that
+    /// thread creates its first window.
+    fn ImmDisableIME(id_thread: u32) -> i32;
+}
 
 const TIMER_ID: usize = 1;
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(3);
@@ -193,6 +201,15 @@ pub fn run(
     warnings: Vec<String>,
     lang: Lang,
 ) -> Result<(), String> {
+    // This process has no text input of its own: the message window is never
+    // shown, and the menu/message boxes are read-only. Disabling the IME for
+    // the UI thread before the first window exists keeps the whole text-input
+    // stack (Sogou/TSF IME DLLs and their input contexts) out of the process.
+    // DeskPins uses the same call to keep ~40 MB out of its engine thread.
+    unsafe {
+        ImmDisableIME(GetCurrentThreadId());
+    }
+    win::apply_background_memory_policy();
     let paths = InstancePaths::new(instance_key(&settings));
     let mut app = Box::new(App::new(settings, config_path, warnings, lang, paths));
     let pointer = app.as_mut() as *mut App;
@@ -377,6 +394,9 @@ impl App {
         win::remove_icon(self.hwnd);
         self.hidden = true;
         self.icon_registered = false;
+        // The icon is gone; the process only has to keep the Job and pipes
+        // alive, so release its physical pages until it is shown again.
+        win::trim_working_set();
     }
 
     /// Token for an instance the tray did not start: bridge first, cache second.

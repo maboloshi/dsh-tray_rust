@@ -9,6 +9,10 @@ use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW, ProcessMemoryPriority,
+    SetProcessInformation, SetProcessWorkingSetSize,
+};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS,
     NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -17,7 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, HICON, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage, WM_APP, WM_CONTEXTMENU,
-    WM_DESTROY, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_POPUP,
+    WM_DESTROY, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::app::App;
@@ -56,7 +60,9 @@ pub fn create_message_window(app: *mut App, lang: Lang) -> Result<HWND, String> 
         };
         RegisterClassW(&class);
         let hwnd = CreateWindowExW(
-            0,
+            // A tool window never appears in the taskbar or Alt+Tab; the tray is
+            // the only UI this process should expose.
+            WS_EX_TOOLWINDOW,
             class_name.as_ptr(),
             class_name.as_ptr(),
             WS_POPUP,
@@ -74,6 +80,32 @@ pub fn create_message_window(app: *mut App, lang: Lang) -> Result<HWND, String> 
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
         Ok(hwnd)
+    }
+}
+
+/// Tell the memory manager this process is background work: its pages are
+/// trimmed before those of foreground applications under memory pressure.
+/// Best-effort; older systems simply keep the default priority.
+pub fn apply_background_memory_policy() {
+    let priority = MEMORY_PRIORITY_INFORMATION {
+        MemoryPriority: MEMORY_PRIORITY_LOW,
+    };
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessMemoryPriority,
+            (&priority as *const MEMORY_PRIORITY_INFORMATION).cast(),
+            std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+        );
+    }
+}
+
+/// Drop the process working set after the tray is hidden. The service keeps
+/// running; only this UI process pages out until the next show/open.
+pub fn trim_working_set() {
+    unsafe {
+        // SIZE_T(-1), SIZE_T(-1) asks Windows to trim the working set now.
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 
