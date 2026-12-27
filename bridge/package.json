@@ -30,6 +30,6 @@
     "dsh": ">=0.2.0-rc.1 <0.5.0-0"
   },
   "scripts": {
-    "test": "node --test test/"
+    "test": "node --test"
   }
 }

@@ -53,7 +53,7 @@ gives up while the process lives.
 ## Tests
 
 ```powershell
-node --test test/
+node --test
 ```
 
 The tests drive `apply()` with a mock host context, so they need no running
