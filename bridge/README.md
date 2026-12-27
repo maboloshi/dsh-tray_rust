@@ -18,7 +18,7 @@ The package declares `dsh.bundle.patch`, so `dsh plugin` adds it to
 ## Compatibility
 
 <!-- bridge-compat:start -->
-`engines.dsh` accepts `>=0.2.0-rc.1 <0.4.0-0`. Run the `bridge-follow` workflow
+`engines.dsh` accepts `>=0.2.0-rc.1 <0.5.0-0`. Run the `bridge-follow` workflow
 (`.github/workflows/bridge-follow.yml`) manually with a dsh version to
 verify the bridge against it (unit tests plus a real `dsh web` smoke
 test). A version that breaks the host API fails the check and is not

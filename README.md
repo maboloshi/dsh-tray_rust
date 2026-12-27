@@ -217,7 +217,7 @@ github:maboloshi/dsh-tray_rust#path:/bridge
 
 插件只读、只回答当前会话的登录链接，不联网、不落盘 token；协议见 [bridge/README.md](bridge/README.md)。
 <!-- bridge-compat:start -->
-桥接插件的 `engines.dsh` 当前接受 `>=0.2.0-rc.1 <0.4.0-0`；新增 dsh 版本时在 GitHub Actions
+桥接插件的 `engines.dsh` 当前接受 `>=0.2.0-rc.1 <0.5.0-0`；新增 dsh 版本时在 GitHub Actions
 手动运行 `bridge-follow` 并填入版本号即可验证，通过才提交已验证状态。
 <!-- bridge-compat:end -->
 托盘发现外部实例时先问桥接、再回退令牌缓存，都拿不到就打开裸地址。
