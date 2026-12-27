@@ -1,0 +1,68 @@
+name: bridge-follow
+
+# Manually verify the tray bridge against a dsh release (triggered after a
+# release notification from the upstream repository). npm hooks are not used:
+# the registry retired them in 2024. On success the verified version list (and
+# a widened engines.dsh when needed) is committed through the GitHub API; on a
+# failed check no commit is made and an issue is opened instead.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "@deepseek-ai/dsh version(s) to verify, comma-separated (e.g. 0.4.0-alpha.2)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: bridge-follow
+  cancel-in-progress: false
+
+jobs:
+  follow:
+    runs-on: windows-latest
+    env:
+      DSH_FOLLOW_VERSIONS: ${{ github.event.inputs.version }}
+    steps:
+      - name: Check out the default branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Plan the compatibility check
+        id: plan
+        run: node bridge/scripts/follow-dsh.mjs plan
+      - name: Install pnpm
+        if: success() && steps.plan.outputs.candidates != ''
+        run: npm install --global pnpm@11
+      - name: Apply the candidate update for the smoke test
+        if: success() && steps.plan.outputs.needs_commit == 'true'
+        run: node bridge/scripts/follow-dsh.mjs apply
+      - name: Run bridge unit tests
+        id: unit
+        if: success() && steps.plan.outputs.candidates != ''
+        working-directory: bridge
+        run: npm test
+      - name: Smoke-test against real dsh
+        id: smoke
+        if: success() && steps.plan.outputs.candidates != ''
+        env:
+          DSH_FOLLOW_CANDIDATES: ${{ steps.plan.outputs.candidates }}
+        run: node bridge/scripts/smoke.mjs
+      - name: Commit the compatibility update
+        if: success() && steps.plan.outputs.needs_commit == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node bridge/scripts/follow-dsh.mjs commit
+      - name: Report a failed check as an issue
+        if: failure() && steps.plan.outcome == 'success' && (steps.unit.outcome == 'failure' || steps.smoke.outcome == 'failure')
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node bridge/scripts/follow-dsh.mjs report

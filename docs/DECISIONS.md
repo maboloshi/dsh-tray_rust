@@ -35,6 +35,7 @@
 | D29 | 「重载配置」重读同一个 `tray.yml`：UI/更新/日志/重启策略/`allow_external` 立即生效，启动参数下次启动生效，`home`/`profile` 需重启托盘 | 重载不自动重启服务，避免中断会话；identity 字段运行中不可换（互斥名/管道/缓存目录都已按旧值建好） |
 | D30 | 托盘 UI 线程在创建第一个窗口前调用 `ImmDisableIME` | 托盘没有文本输入；不禁用 IME 时，第一次聚焦/弹窗会把 Sogou/TSF 等输入法栈注入进程（实测多 8 个模块、约 3–4 MB 私有工作集，注入完整时约 14 MB 共享）；DeskPins 用同一调用把约 40 MB 文本输入栈挡在进程外 |
 | D31 | 托盘进程设为 `MEMORY_PRIORITY_LOW`；隐藏托盘时调用 `SetProcessWorkingSetSize(-1,-1)` 修剪工作集 | 托盘是后台进程，内存压力下应优先让出物理页；隐藏后只剩 Job 与管道，实测工作集 11.8 MB → 0.8 MB（提交不变）。消息窗口加 `WS_EX_TOOLWINDOW`，不参与任务栏/Alt+Tab |
+| D32 | 桥接兼容性由手动触发的 CI 验证：订阅上游发布邮件后手动运行 `bridge-follow`（`workflow_dispatch` 填版本号）→ Windows runner（单测 + 真 `dsh web` 冒烟）→ 通过则经 GitHub API 提交已验证版本（`bridge/verified-dsh.json`）并在需要时放宽范围，失败开 issue | npm hooks 服务已于 2024-07 停用（API 返回 410 Gone，npm 11+ 移除 `npm hook` 命令）；不常驻轮询，由人按发布通知触发即可；已验证版本集合避免重复重测；API 提交由 GitHub 签名，不在 CI 存 GPG key |
 
 ## 待办（尚未决策）
 

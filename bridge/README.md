@@ -17,11 +17,18 @@ The package declares `dsh.bundle.patch`, so `dsh plugin` adds it to
 
 ## Compatibility
 
-`engines.dsh` accepts `>=0.2.0-rc.1 <0.4.0-0`. The bridge was re-checked against
-`dsh 0.3.0-alpha.1`: `webApp.getAdvertisedUrl()`, the
-`webserver/entry-url` emit, and `webServer.port` are unchanged, so the host
-adapter needs no API changes. `0.3.0-alpha.1` also enforces `engines.dsh` on
-install, which is why the upper bound now admits `0.3.x`.
+<!-- bridge-compat:start -->
+`engines.dsh` accepts `>=0.2.0-rc.1 <0.4.0-0`. Run the `bridge-follow` workflow
+(`.github/workflows/bridge-follow.yml`) manually with a dsh version to
+verify the bridge against it (unit tests plus a real `dsh web` smoke
+test). A version that breaks the host API fails the check and is not
+committed.
+<!-- bridge-compat:end -->
+
+The host API the bridge relies on is `webApp.getAdvertisedUrl()`, the
+`webserver/entry-url` emit, and `webServer.port`. dsh 0.3.0-alpha.1 also
+enforces `engines.dsh` on install, so the range must admit a release before it
+can be added to a profile.
 
 ## Contract
 
